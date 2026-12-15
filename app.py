@@ -97,8 +97,9 @@ def api_candles():
 DELTA_LOCK = threading.Lock()
 DELTA_STATE = {}
 GUID2SYM = {}
-WS_INFO = {"connected": False, "last_event": 0, "messages": 0,
-           "errors": [], "token_type": "uuid"}
+WS_INFO = {"connected": False, "last_event": 0, "messages": 0, "errors": [],
+           "token_type": "uuid", "auth_attempts": [], "last_messages": [],
+           "sub_errors": []}
 CURRENT_WS = None
 
 def new_state():
@@ -106,15 +107,26 @@ def new_state():
             "buckets": {tf: {} for tf in TFS}}
 
 def get_jwt():
+    attempts = []
     try:
         r = requests.post("https://api.alor.ru/auth/refresh",
                           params={"token": TOKEN_ALOR}, timeout=10)
-        if r.status_code == 200:
-            t = r.json().get("token")
-            if t:
-                return t
+        attempts.append({"method": "params", "status": r.status_code})
+        if r.status_code == 200 and r.json().get("token"):
+            WS_INFO["auth_attempts"] = attempts
+            return r.json()["token"]
     except Exception as e:
-        WS_INFO["errors"] = (WS_INFO["errors"] + ["refresh: " + str(e)])[-5:]
+        attempts.append({"method": "params", "error": str(e)})
+    try:
+        r = requests.post("https://api.alor.ru/auth/refresh",
+                          json={"token": TOKEN_ALOR}, timeout=10)
+        attempts.append({"method": "json", "status": r.status_code})
+        if r.status_code == 200 and r.json().get("token"):
+            WS_INFO["auth_attempts"] = attempts
+            return r.json()["token"]
+    except Exception as e:
+        attempts.append({"method": "json", "error": str(e)})
+    WS_INFO["auth_attempts"] = attempts
     return None
 
 def parse_side(tr):
@@ -185,12 +197,17 @@ def ws_on_open(ws):
         }))
 
 def ws_on_message(ws, message):
+    WS_INFO["messages"] += 1
+    WS_INFO["last_event"] = time.time()
+    WS_INFO["last_messages"] = (WS_INFO["last_messages"] + [message[:300]])[-5:]
     try:
         msg = json.loads(message)
     except Exception:
         return
-    WS_INFO["messages"] += 1
-    WS_INFO["last_event"] = time.time()
+    code = msg.get("httpCode")
+    if code is not None and code != 200:
+        WS_INFO["sub_errors"] = (WS_INFO["sub_errors"] + [message[:300]])[-5:]
+        return
     guid = msg.get("guid")
     data = msg.get("data")
     symbol = GUID2SYM.get(guid)
@@ -224,10 +241,10 @@ def ws_run():
                 on_message=ws_on_message,
                 on_error=ws_on_error,
                 on_close=ws_on_close)
-            wsock.run_forever(ping_interval=20, ping_timeout=10)
+            wsock.run_forever()
         except Exception as e:
             WS_INFO["errors"] = (WS_INFO["errors"] + [str(e)])[-5:]
-        time.sleep(5)
+        time.sleep(3)
 
 def ws_watchdog():
     while True:
@@ -274,6 +291,9 @@ def delta_debug():
             "tf": tf,
             "ws_connected": WS_INFO["connected"],
             "token_type": WS_INFO["token_type"],
+            "auth_attempts": WS_INFO["auth_attempts"],
+            "sub_errors": WS_INFO["sub_errors"],
+            "last_messages": WS_INFO["last_messages"],
             "ws_messages_total": WS_INFO["messages"],
             "ws_last_errors": WS_INFO["errors"],
             "trades_received": st.get("last_count", 0),
