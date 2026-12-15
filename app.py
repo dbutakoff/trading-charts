@@ -10,7 +10,7 @@ from datetime import datetime, timedelta
 app = Flask(__name__)
 
 # Конфигурация
-ALOR_TOKEN = 74085c60-d875-405f-a0cd-dd8c8961337a
+ALOR_TOKEN = "74085c60-d875-405f-a0cd-dd8c8961337a"
 SYMBOLS = ["SBER", "GAZP", "LKOH", "ROSN", "VTBR", "MX", "RTS", "Si"]
 TIMEFRAMES = {
     "1м": 60,
