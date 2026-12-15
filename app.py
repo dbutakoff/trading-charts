@@ -11,6 +11,7 @@ TOKEN_ALOR = os.getenv("TOKEN_ALOR", "74085c60-d875-405f-a0cd-dd8c8961337a")
 BASE_URL = "https://api.alor.ru/md/history"
 HEADERS = {"Authorization": f"Bearer {TOKEN_ALOR}"}
 TFS = [60, 300, 3600, 14400, 86400]
+SYMBOLS = ["SBER", "GAZP", "VTBR", "BRF7", "RIZ6", "GDZ6", "MXZ6", "NGZ6"]
 
 # ===== БАЗА СДЕЛОК =====
 DB_DIR = "/data" if os.path.isdir("/data") else "."
@@ -91,7 +92,6 @@ def api_candles():
 # ===== ДЕЛЬТА (лента сделок) =====
 DELTA_LOCK = threading.Lock()
 DELTA_STATE = {}
-DELTA_THREAD_STARTED = False
 
 def parse_side(tr):
     s = str(tr.get("side", "")).lower()
@@ -101,38 +101,58 @@ def parse_side(tr):
         return -1
     return None
 
+def norm_trade(tr):
+    sign = parse_side(tr)
+    if sign is None:
+        return None
+    ts = tr.get("timestamp") or tr.get("ts") or tr.get("time")
+    if ts is None or isinstance(ts, str):
+        return None
+    try:
+        ts = int(ts)
+        qty = float(tr.get("qty") or tr.get("volume") or tr.get("q") or 0)
+    except (ValueError, TypeError):
+        return None
+    if ts > 10 ** 12:
+        ts = ts // 1000
+    return sign, ts, qty
+
 def fetch_trades(symbol, frm, to):
     url = f"https://api.alor.ru/md/v2/trades/MOEX/{symbol}"
-    variants = [{"from": frm, "to": to}, {"from": frm, "to": to, "limit": 5000}, {}]
+    variants = [{"from": frm, "to": to}, {"limit": 1000}, {}]
+    last_status = None
     for params in variants:
         try:
             r = requests.get(url, headers=HEADERS, params=params, timeout=10)
+            last_status = r.status_code
             if r.status_code == 200:
                 data = r.json()
                 if isinstance(data, dict):
-                    return data.get("trades", [])
+                    for key in ("trades", "data", "items"):
+                        if isinstance(data.get(key), list):
+                            return data[key], last_status
+                    return [], last_status
                 if isinstance(data, list):
-                    return data
-        except Exception:
-            continue
-    return []
+                    return data, last_status
+        except Exception as e:
+            last_status = str(e)
+    return [], last_status
 
 def ingest(symbol, trades):
     with DELTA_LOCK:
         st = DELTA_STATE.setdefault(symbol, {"seen": set(), "last_poll": 0,
+                                             "last_status": None, "last_count": 0,
+                                             "sample": None,
                                              "buckets": {tf: {} for tf in TFS}})
         for tr in trades:
-            key = (tr.get("id"), tr.get("timestamp"))
+            nt = norm_trade(tr)
+            if nt is None:
+                continue
+            sign, ts, qty = nt
+            key = (tr.get("id"), ts)
             if key in st["seen"]:
                 continue
             st["seen"].add(key)
-            sign = parse_side(tr)
-            ts = tr.get("timestamp")
-            qty = tr.get("qty") or 0
-            if sign is None or ts is None:
-                continue
-            if ts > 10 ** 12:
-                ts = ts // 1000
             for tf in TFS:
                 b = ts // tf * tf
                 st["buckets"][tf][b] = st["buckets"][tf].get(b, 0) + sign * qty
@@ -151,11 +171,16 @@ def poll_symbol(symbol):
         if not st:
             return
         frm = st["last_poll"] - 2 if st["last_poll"] else now - 4 * 3600
-    trades = fetch_trades(symbol, frm, now)
+    trades, status = fetch_trades(symbol, frm, now)
     if trades:
         ingest(symbol, trades)
     with DELTA_LOCK:
-        DELTA_STATE[symbol]["last_poll"] = now
+        st = DELTA_STATE[symbol]
+        st["last_poll"] = now
+        st["last_status"] = status
+        st["last_count"] = len(trades)
+        if trades:
+            st["sample"] = trades[0]
 
 def delta_loop():
     while True:
@@ -170,21 +195,50 @@ def delta_loop():
 
 @app.route("/api/delta")
 def api_delta():
-    global DELTA_THREAD_STARTED
     symbol = request.args.get("symbol", "SBER")
     try:
         tf = int(request.args.get("tf", 300))
     except ValueError:
         tf = 300
     with DELTA_LOCK:
-        if symbol not in DELTA_STATE:
-            DELTA_STATE[symbol] = {"seen": set(), "last_poll": 0,
-                                   "buckets": {t: {} for t in TFS}}
-        buckets = dict(DELTA_STATE[symbol]["buckets"].get(tf, {}))
-    if not DELTA_THREAD_STARTED:
-        DELTA_THREAD_STARTED = True
-        threading.Thread(target=delta_loop, daemon=True).start()
+        st = DELTA_STATE.setdefault(symbol, {"seen": set(), "last_poll": 0,
+                                             "last_status": None, "last_count": 0,
+                                             "sample": None,
+                                             "buckets": {tf2: {} for tf2 in TFS}})
+        buckets = dict(st["buckets"].get(tf, {}))
     return jsonify([{"time": k, "delta": v} for k, v in sorted(buckets.items())])
+
+@app.route("/api/delta_debug")
+def delta_debug():
+    symbol = request.args.get("symbol", "SBER")
+    try:
+        tf = int(request.args.get("tf", 300))
+    except ValueError:
+        tf = 300
+    with DELTA_LOCK:
+        st = DELTA_STATE.get(symbol, {})
+        buckets = st.get("buckets", {}).get(tf, {})
+        return jsonify({
+            "symbol": symbol,
+            "tf": tf,
+            "last_http_status": st.get("last_status"),
+            "trades_in_last_poll": st.get("last_count"),
+            "sample_trade_from_alor": st.get("sample"),
+            "unique_trades_seen": len(st.get("seen", ())),
+            "delta_buckets_count": len(buckets),
+            "last_3_delta_buckets": sorted(buckets.items())[-3:],
+        })
+
+def boot_delta():
+    with DELTA_LOCK:
+        for s in SYMBOLS:
+            DELTA_STATE.setdefault(s, {"seen": set(), "last_poll": 0,
+                                       "last_status": None, "last_count": 0,
+                                       "sample": None,
+                                       "buckets": {tf: {} for tf in TFS}})
+    threading.Thread(target=delta_loop, daemon=True).start()
+
+boot_delta()
 
 APP_HTML = """<!DOCTYPE html>
 <html lang="ru">
@@ -203,7 +257,7 @@ APP_HTML = """<!DOCTYPE html>
   button.active2 { background:#238636; border-color:#2ea043; }
   label { font-size:13px; color:#9aa4b2; }
   #info { margin-left:auto; font-size:14px; color:#9aa4b2; }
-  #chart { width:100%; height:calc(100vh - 115px); }
+  #chart { width:100%; height:calc(100vh - 115px); touch-action:none; }
   .wrap { padding:14px; max-width:1100px; margin:0 auto; }
   .card { background:#161b22; border:1px solid #21262d; border-radius:8px; padding:14px; margin-bottom:14px; }
   .card h3 { margin:0 0 10px 0; font-size:15px; color:#58a6ff; }
@@ -243,26 +297,11 @@ APP_HTML = """<!DOCTYPE html>
 
 <div id="tradesWrap" class="wrap" style="display:none">
   <div class="card">
-    <h3>➕ Добавить сделку</h3>
-    <form class="row" id="tradeForm">
-      <div><small>Инструмент</small><select id="f_symbol"></select></div>
-      <div><small>Направление</small><select id="f_dir"><option value="long">Лонг</option><option value="short">Шорт</option></select></div>
-      <div><small>Вход</small><input id="f_entry" type="number" step="any" required></div>
-      <div><small>Стоп</small><input id="f_stop" type="number" step="any" required></div>
-      <div><small>Цель</small><input id="f_target" type="number" step="any" required></div>
-      <div><small>Лоты</small><input id="f_lots" type="number" step="any" value="1" required></div>
-      <div><small>Руб/пункт за лот</small><input id="f_pv" type="number" step="any" value="10"></div>
-      <div><small>Комментарий</small><input id="f_note" type="text" placeholder="сетап..."></div>
-      <button type="submit">Добавить</button>
-    </form>
-    <small>Руб/пункт за лот: для акций = размер лота (SBER=10), для фьючерсов = стоимость пункта (смотри в терминале).</small>
-  </div>
-  <div class="card">
     <h3>📊 Статистика</h3>
     <div class="stats" id="stats"></div>
   </div>
   <div class="card">
-    <h3>📒 Журнал сделок</h3>
+    <h3>📒 Журнал сделок (заполняет агент автоматически)</h3>
     <table id="tradesTable">
       <thead><tr><th>Дата</th><th>Инстр.</th><th>Напр.</th><th>Вход</th><th>Стоп</th><th>Цель</th><th>Лоты</th><th>R:R</th><th>Риск ₽</th><th>Результат</th><th></th></tr></thead>
       <tbody></tbody>
@@ -282,12 +321,11 @@ APP_HTML = """<!DOCTYPE html>
 </div>
 
 <script>
-const SYMBOLS = ["SBER","GAZP","VTBR","BRF7","RTSZ6","GDZ6","MXZ6","NGZ6"];
+const SYMBOLS = ["SBER","GAZP","VTBR","BRF7","RIZ6","GDZ6","MXZ6","NGZ6"];
 let curSymbol = "SBER", curTf = 300, curType = "ohlc", chartVisible = true;
 
 const sel = document.getElementById("symbol");
-const fsel = document.getElementById("f_symbol");
-SYMBOLS.forEach(s => { sel.appendChild(new Option(s, s)); fsel.appendChild(new Option(s, s)); });
+SYMBOLS.forEach(s => { sel.appendChild(new Option(s, s)); });
 sel.onchange = () => { curSymbol = sel.value; loadChart(); };
 
 document.querySelectorAll("#tfs button").forEach(b => b.onclick = () => {
@@ -381,12 +419,12 @@ async function loadChart() {
     const prev = data[data.length - 2] || last;
     const chg = ((last.close - prev.close) / prev.close * 100).toFixed(2);
     const curDelta = deltaMap[last.time] !== undefined ? deltaMap[last.time] : null;
-    let dText = curDelta === null ? "Δ: накапливается..." : "Δ бара: " + (curDelta >= 0 ? "+" : "") + curDelta;
+    let dText = curDelta === null ? "Δ: нет данных" : "Δ бара: " + (curDelta >= 0 ? "+" : "") + curDelta;
     info.textContent = curSymbol + ": " + last.close + " (" + chg + "%) | " + dText;
   } catch (e) { info.textContent = "Ошибка: " + e; }
 }
 
-// ===== СДЕЛКИ =====
+// ===== СДЕЛКИ (только чтение, журнал заполняет агент) =====
 function calc(t) {
   const dir = t.direction === "long" ? 1 : -1;
   const riskPts = Math.abs(t.entry - t.stop);
@@ -406,6 +444,9 @@ async function loadTrades() {
   const trades = await res.json();
   const tbody = document.querySelector("#tradesTable tbody");
   tbody.innerHTML = "";
+  if (trades.length === 0) {
+    tbody.innerHTML = '<tr><td colspan="11" style="text-align:center;color:#8b949e">Пока пусто. Сделки появится после запуска паттерн-движка агента.</td></tr>';
+  }
   trades.forEach(t => {
     const c = calc(t);
     let result = t.status === "open" ? "🔵 открыта" :
@@ -416,8 +457,7 @@ async function loadTrades() {
       (t.direction === "long" ? "🟢" : "🔴") + "</td><td>" + t.entry + "</td><td>" + t.stop +
       "</td><td>" + t.target + "</td><td>" + t.lots + "</td><td>1:" + c.rr.toFixed(1) +
       "</td><td>" + c.riskRub.toFixed(0) + "</td><td>" + result + "</td>" +
-      "<td>" + (t.status === "open" ? '<button onclick="closeTrade(' + t.id + ')">Закрыть</button> ' : "") +
-      '<button onclick="delTrade(' + t.id + ')">✕</button></td>';
+      '<td><button onclick="delTrade(' + t.id + ')">✕</button></td>';
     tbody.appendChild(tr);
   });
   const closed = trades.filter(t => t.status === "closed").map(t => calc(t).pnlRub);
@@ -434,42 +474,11 @@ async function loadTrades() {
     "<span>Общий P&L: <b class='" + (total >= 0 ? "win" : "loss") + "'>" + total.toFixed(0) + " ₽</b></span>";
 }
 
-async function closeTrade(id) {
-  const exit = prompt("Цена выхода:");
-  if (exit === null || exit === "") return;
-  await fetch("/api/trades/" + id + "/close", {
-    method: "POST", headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ exit_price: parseFloat(exit) })
-  });
-  loadTrades();
-}
-
 async function delTrade(id) {
   if (!confirm("Удалить сделку?")) return;
   await fetch("/api/trades/" + id, { method: "DELETE" });
   loadTrades();
 }
-
-document.getElementById("tradeForm").onsubmit = async (e) => {
-  e.preventDefault();
-  await fetch("/api/trades", {
-    method: "POST", headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      symbol: document.getElementById("f_symbol").value,
-      direction: document.getElementById("f_dir").value,
-      entry: document.getElementById("f_entry").value,
-      stop: document.getElementById("f_stop").value,
-      target: document.getElementById("f_target").value,
-      lots: document.getElementById("f_lots").value,
-      point_value: document.getElementById("f_pv").value,
-      note: document.getElementById("f_note").value
-    })
-  });
-  e.target.reset();
-  document.getElementById("f_pv").value = 10;
-  document.getElementById("f_lots").value = 1;
-  loadTrades();
-};
 
 document.getElementById("calcForm").onsubmit = (e) => {
   e.preventDefault();
@@ -498,4 +507,4 @@ def index():
 
 if __name__ == "__main__":
     port = int(os.getenv("PORT", 8080))
-    app.run(host="0.0.0.0", port=port)
+    app.run(host="0.0.0.0", port=port, threaded=True)
