@@ -66,7 +66,7 @@ def trades_delete(tid):
     conn.close()
     return jsonify({"ok": True})
 
-# ===== СВЕЧИ (с авто-повтором при ошибке) =====
+# ===== СВЕЧИ (с авто-повтором при сбое) =====
 @app.route("/api/candles")
 def api_candles():
     symbol = request.args.get("symbol", "SBER")
@@ -366,12 +366,13 @@ async function loadChart() {
     const layout = {
       paper_bgcolor: "#0d1117", plot_bgcolor: "#0d1117",
       font: { color: "#9aa4b2" },
-      margin: { l: 60, r: 20, t: 15, b: 30 },
+      margin: { l: 45, r: 60, t: 15, b: 30 },
       showlegend: false, hovermode: "x unified", dragmode: "pan",
-      xaxis: { type: "category", anchor: "y3", tickangle: 0, gridcolor: "#1f2937", tickfont: { size: 10 } },
-      yaxis:  { domain: [0.42, 1],    anchor: "x", gridcolor: "#1f2937" },
-      yaxis2: { domain: [0.24, 0.38], anchor: "x", gridcolor: "#1f2937", tickfont: { size: 10 } },
-      yaxis3: { domain: [0, 0.18],    anchor: "x", gridcolor: "#1f2937", zeroline: true, zerolinecolor: "#30363d", tickfont: { size: 10 } }
+      xaxis: { type: "category", anchor: "y3", tickangle: 0, gridcolor: "#1f2937", tickfont: { size: 10 }, rangeslider: { visible: false } },
+      yaxis:  { domain: [0.42, 1],    anchor: "x", gridcolor: "#1f2937", side: "right", tickfont: { size: 11 } },
+      yaxis4: { overlaying: "y", side: "left", showgrid: false, tickfont: { size: 11 } },
+      yaxis2: { domain: [0.24, 0.38], anchor: "x", gridcolor: "#1f2937", tickfont: { size: 9 }, side: "left" },
+      yaxis3: { domain: [0, 0.18],    anchor: "x", gridcolor: "#1f2937", zeroline: true, zerolinecolor: "#30363d", tickfont: { size: 9 }, side: "left" }
     };
     Plotly.react("chart", [price, vol, delta], layout,
       { responsive: true, displayModeBar: false, scrollZoom: true, doubleClick: "reset" });
