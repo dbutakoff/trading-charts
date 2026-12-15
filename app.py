@@ -66,7 +66,7 @@ def trades_delete(tid):
     conn.close()
     return jsonify({"ok": True})
 
-# ===== СВЕЧИ =====
+# ===== СВЕЧИ (с авто-повтором при ошибке) =====
 @app.route("/api/candles")
 def api_candles():
     symbol = request.args.get("symbol", "SBER")
@@ -79,6 +79,9 @@ def api_candles():
               "from": now - tf * 500, "to": now, "tf": tf}
     try:
         r = requests.get(BASE_URL, headers=HEADERS, params=params, timeout=10)
+        if r.status_code != 200:
+            time.sleep(1)
+            r = requests.get(BASE_URL, headers=HEADERS, params=params, timeout=10)
         if r.status_code != 200:
             return jsonify({"error": r.status_code}), 502
         return jsonify(r.json().get("history", []))
@@ -350,14 +353,14 @@ async function loadChart() {
     };
     const vol = {
       x: labels, y: data.map(c => c.volume), type: "bar",
-      marker: { color: data.map(c => c.close >= c.open ? "rgba(38,166,154,0.45)" : "rgba(239,83,80,0.45)") },
-      xaxis: "x2", yaxis: "y2", hoverinfo: "y", name: "Объем"
+      marker: { color: data.map(c => c.close >= c.open ? "rgba(38,166,154,0.6)" : "rgba(239,83,80,0.6)") },
+      xaxis: "x", yaxis: "y2", hoverinfo: "y", name: "Объем"
     };
     const deltaY = data.map(c => deltaMap[c.time] !== undefined ? deltaMap[c.time] : null);
     const delta = {
       x: labels, y: deltaY, type: "bar",
-      marker: { color: deltaY.map(v => v === null ? "#333" : (v >= 0 ? "rgba(38,166,154,0.8)" : "rgba(239,83,80,0.8)")) },
-      xaxis: "x3", yaxis: "y3", hoverinfo: "y", name: "Дельта"
+      marker: { color: deltaY.map(v => v === null ? "#21262d" : (v >= 0 ? "rgba(38,166,154,0.9)" : "rgba(239,83,80,0.9)")) },
+      xaxis: "x", yaxis: "y3", hoverinfo: "y", name: "Дельта"
     };
 
     const layout = {
@@ -365,12 +368,10 @@ async function loadChart() {
       font: { color: "#9aa4b2" },
       margin: { l: 60, r: 20, t: 15, b: 30 },
       showlegend: false, hovermode: "x unified", dragmode: "pan",
-      xaxis:  { type: "category", domain: [0, 1], anchor: "y",  matches: "x3", showticklabels: false, gridcolor: "#1f2937" },
-      xaxis2: { type: "category", domain: [0, 1], anchor: "y2", matches: "x3", showticklabels: false, gridcolor: "#1f2937" },
-      xaxis3: { type: "category", domain: [0, 1], anchor: "y3", gridcolor: "#1f2937" },
-      yaxis:  { gridcolor: "#1f2937", domain: [0.42, 1] },
-      yaxis2: { gridcolor: "#1f2937", domain: [0.24, 0.38], showticklabels: true, tickfont: { size: 10 } },
-      yaxis3: { gridcolor: "#1f2937", domain: [0, 0.18], zeroline: true, zerolinecolor: "#30363d", tickfont: { size: 10 } }
+      xaxis: { type: "category", anchor: "y3", tickangle: 0, gridcolor: "#1f2937", tickfont: { size: 10 } },
+      yaxis:  { domain: [0.42, 1],    anchor: "x", gridcolor: "#1f2937" },
+      yaxis2: { domain: [0.24, 0.38], anchor: "x", gridcolor: "#1f2937", tickfont: { size: 10 } },
+      yaxis3: { domain: [0, 0.18],    anchor: "x", gridcolor: "#1f2937", zeroline: true, zerolinecolor: "#30363d", tickfont: { size: 10 } }
     };
     Plotly.react("chart", [price, vol, delta], layout,
       { responsive: true, displayModeBar: false, scrollZoom: true, doubleClick: "reset" });
@@ -378,9 +379,9 @@ async function loadChart() {
     const last = data[data.length - 1];
     const prev = data[data.length - 2] || last;
     const chg = ((last.close - prev.close) / prev.close * 100).toFixed(2);
-    const curDelta = deltaMap[last.time] !== undefined ? deltaMap[last.time] : 0;
-    info.textContent = curSymbol + ": " + last.close + " (" + chg + "%) | Δ бара: " +
-      (curDelta >= 0 ? "+" : "") + curDelta;
+    const curDelta = deltaMap[last.time] !== undefined ? deltaMap[last.time] : null;
+    let dText = curDelta === null ? "Δ: накапливается..." : "Δ бара: " + (curDelta >= 0 ? "+" : "") + curDelta;
+    info.textContent = curSymbol + ": " + last.close + " (" + chg + "%) | " + dText;
   } catch (e) { info.textContent = "Ошибка: " + e; }
 }
 
