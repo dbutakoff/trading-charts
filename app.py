@@ -1,22 +1,31 @@
 import os
 import time
-import json
-import uuid
 import sqlite3
 import threading
 import requests
-import websocket
+from datetime import datetime, timezone, timedelta
 from flask import Flask, request, jsonify
 
 app = Flask(__name__)
 
 TOKEN_ALOR = os.getenv("TOKEN_ALOR", "74085c60-d875-405f-a0cd-dd8c8961337a")
 BASE_URL = "https://api.alor.ru/md/history"
-WS_URL = "wss://api.alor.ru/ws"
-AUTH_URL = "https://api.alor.ru/auth/refresh"
 HEADERS = {"Authorization": f"Bearer {TOKEN_ALOR}"}
 TFS = [60, 300, 3600, 14400, 86400]
 SYMBOLS = ["SBER", "GAZP", "VTBR", "BRF7", "RIZ6", "GDZ6", "MXZ6", "NGZ6"]
+MSK = timezone(timedelta(hours=3))
+
+# Тип рынка для публичной ленты MOEX ISS
+ISS_META = {
+    "SBER": ("stock", "shares"),
+    "GAZP": ("stock", "shares"),
+    "VTBR": ("stock", "shares"),
+    "BRF7": ("futures", "derivatives"),
+    "RIZ6": ("futures", "derivatives"),
+    "GDZ6": ("futures", "derivatives"),
+    "MXZ6": ("futures", "derivatives"),
+    "NGZ6": ("futures", "derivatives"),
+}
 
 # ===== БАЗА СДЕЛОК =====
 DB_DIR = "/data" if os.path.isdir("/data") else "."
@@ -94,79 +103,29 @@ def api_candles():
     except Exception as e:
         return jsonify({"error": str(e)}), 500
 
-# ===== ДЕЛЬТА ЧЕРЕЗ WEBSOCKET =====
+# ===== ДЕЛЬТА ЧЕРЕЗ ПУБЛИЧНУЮ ЛЕНТУ MOEX ISS =====
 DELTA_LOCK = threading.Lock()
 DELTA_STATE = {}
-GUID2SYM = {}
-WS_INFO = {"connected": False, "last_event": 0, "messages": 0, "errors": [],
-           "token_type": "uuid", "auth_attempts": [], "last_messages": [],
-           "sub_errors": []}
-CURRENT_WS = None
+ISS_STATE = {}
 
 def new_state():
     return {"seen": set(), "last_count": 0, "sample": None,
             "buckets": {tf: {} for tf in TFS}}
 
-def get_jwt():
-    """Пробуем 4 способа обмена токена на JWT, первый успешный запоминаем."""
-    attempts = []
-    candidates = [
-        ("GET_params",  "GET",  {"params": {"token": TOKEN_ALOR}}),
-        ("POST_json",   "POST", {"json": {"token": TOKEN_ALOR}}),
-        ("POST_params", "POST", {"params": {"token": TOKEN_ALOR}}),
-        ("GET_header",  "GET",  {"headers": {"Authorization": f"Bearer {TOKEN_ALOR}"}}),
-    ]
-    for name, method, kw in candidates:
-        try:
-            r = requests.request(method, AUTH_URL, timeout=10, **kw)
-            attempts.append({"m": name, "s": r.status_code})
-            if r.status_code == 200:
-                tok = r.json().get("token")
-                if tok:
-                    WS_INFO["auth_attempts"] = attempts
-                    return tok
-        except Exception as e:
-            attempts.append({"m": name, "e": str(e)[:80]})
-    WS_INFO["auth_attempts"] = attempts
-    return None
+def new_iss_state():
+    return {"cursor": 0, "rows": 0, "last_status": None, "prev_price": None,
+            "prev_sign": 1, "trade_date": None, "errors": []}
 
-def parse_side(tr):
-    s = str(tr.get("side", "")).lower()
-    if s in ("b", "buy"):
-        return 1
-    if s in ("s", "sell"):
-        return -1
-    return None
-
-def norm_trade(tr):
-    sign = parse_side(tr)
-    if sign is None:
-        return None
-    ts = tr.get("timestamp") or tr.get("ts") or tr.get("time")
-    if ts is None or isinstance(ts, str):
-        return None
-    try:
-        ts = int(ts)
-        qty = float(tr.get("qty") or tr.get("volume") or tr.get("q") or 0)
-    except (ValueError, TypeError):
-        return None
-    if ts > 10 ** 12:
-        ts = ts // 1000
-    return sign, ts, qty
-
-def ingest_trade(symbol, tr):
-    nt = norm_trade(tr)
-    if nt is None:
-        return
-    sign, ts, qty = nt
-    key = (tr.get("id"), ts)
+def ingest_raw(symbol, tid, ts, sign, qty, sample=None):
+    key = (tid, ts)
     with DELTA_LOCK:
         st = DELTA_STATE.setdefault(symbol, new_state())
         if key in st["seen"]:
             return
         st["seen"].add(key)
         st["last_count"] += 1
-        st["sample"] = tr
+        if sample is not None:
+            st["sample"] = sample
         for tf in TFS:
             b = ts // tf * tf
             st["buckets"][tf][b] = st["buckets"][tf].get(b, 0) + sign * qty
@@ -178,92 +137,87 @@ def ingest_trade(symbol, tr):
                 cutoff = sorted(bk.keys())[-3000]
                 st["buckets"][tf] = {k: v for k, v in bk.items() if k >= cutoff}
 
-def ws_on_open(ws):
-    global CURRENT_WS
-    CURRENT_WS = ws
-    WS_INFO["connected"] = True
-    WS_INFO["last_event"] = time.time()
-    GUID2SYM.clear()
-    token = WS_INFO.get("jwt") or TOKEN_ALOR
-    for s in SYMBOLS:
-        guid = str(uuid.uuid4())
-        GUID2SYM[guid] = s
-        ws.send(json.dumps({
-            "opcode": "TradesGetAndSubscribe",
-            "guid": guid,
-            "token": token,
-            "code": s,
-            "exchange": "MOEX",
-            "format": "Simple"
-        }))
-
-def ws_on_message(ws, message):
-    WS_INFO["messages"] += 1
-    WS_INFO["last_event"] = time.time()
-    WS_INFO["last_messages"] = (WS_INFO["last_messages"] + [message[:300]])[-5:]
-    try:
-        msg = json.loads(message)
-    except Exception:
-        return
-    code = msg.get("httpCode")
-    if code is not None and code != 200:
-        WS_INFO["sub_errors"] = (WS_INFO["sub_errors"] + [message[:300]])[-5:]
-        return
-    guid = msg.get("guid")
-    data = msg.get("data")
-    symbol = GUID2SYM.get(guid)
-    if not symbol or data is None:
-        return
-    items = data if isinstance(data, list) else [data]
-    for tr in items:
-        if isinstance(tr, dict):
-            ingest_trade(symbol, tr)
-
-def ws_on_error(ws, error):
-    WS_INFO["connected"] = False
-    WS_INFO["errors"] = (WS_INFO["errors"] + [str(error)])[-5:]
-
-def ws_on_close(ws, code, msg):
-    WS_INFO["connected"] = False
-
-def ws_run():
+def iss_poll(symbol):
+    st = ISS_STATE.setdefault(symbol, new_iss_state())
     while True:
-        jwt = get_jwt()
-        if jwt:
-            WS_INFO["jwt"] = jwt
-            WS_INFO["token_type"] = "jwt"
-        else:
-            WS_INFO["jwt"] = None
-            WS_INFO["token_type"] = "uuid"
+        engine, market = ISS_META[symbol]
+        url = f"https://iss.moex.com/iss/engines/{engine}/markets/{market}/securities/{symbol}/trades.json"
         try:
-            wsock = websocket.WebSocketApp(
-                WS_URL,
-                on_open=ws_on_open,
-                on_message=ws_on_message,
-                on_error=ws_on_error,
-                on_close=ws_on_close)
-            wsock.run_forever()
+            r = requests.get(url, params={"start": st["cursor"], "length": 5000}, timeout=15)
+            st["last_status"] = r.status_code
+            if r.status_code != 200:
+                return
+            block = r.json().get("trades", {})
+            cols = block.get("columns", [])
+            rows = block.get("data", [])
         except Exception as e:
-            WS_INFO["errors"] = (WS_INFO["errors"] + [str(e)])[-5:]
-        time.sleep(3)
-
-def ws_watchdog():
-    while True:
-        time.sleep(25 * 60)
-        jwt = get_jwt()
-        if jwt:
-            WS_INFO["jwt"] = jwt
-        if CURRENT_WS:
+            st["errors"] = (st["errors"] + [str(e)[:80]])[-3:]
+            return
+        if not rows:
+            return
+        idx = {name: i for i, name in enumerate(cols)}
+        new_date = None
+        for row in rows:
+            tid = row[idx["id"]] if "id" in idx else None
+            price = float(row[idx["price"]]) if "price" in idx else 0.0
+            qty = float(row[idx["qty"]]) if "qty" in idx else 0.0
+            tstr = row[idx.get("trade_time", idx.get("time", 0))] if ("trade_time" in idx or "time" in idx) else None
+            dstr = row[idx["trade_date"]] if "trade_date" in idx else None
+            if dstr:
+                new_date = str(dstr)
+            # время сделки -> epoch
             try:
-                CURRENT_WS.close()
+                if dstr:
+                    day = datetime.strptime(str(dstr), "%Y-%m-%d").date()
+                else:
+                    day = datetime.now(MSK).date()
+                tms = str(tstr) if tstr else "00:00:00"
+                tm = datetime.strptime(tms[:8], "%H:%M:%S").time()
+                ts = int(datetime.combine(day, tm).replace(tzinfo=MSK).timestamp())
+            except Exception:
+                ts = int(time.time())
+            # tick-rule: определяем агрессора
+            if st["prev_price"] is None:
+                sign = st["prev_sign"]
+            elif price > st["prev_price"]:
+                sign = 1
+            elif price < st["prev_price"]:
+                sign = -1
+            else:
+                sign = st["prev_sign"]
+            st["prev_price"] = price
+            st["prev_sign"] = sign
+            ingest_raw(symbol, tid, ts, sign, qty, sample={"price": price, "qty": qty, "side": "B" if sign > 0 else "S", "time": tstr})
+        st["rows"] += len(rows)
+        st["cursor"] += len(rows)
+        if new_date and st["trade_date"] and new_date != st["trade_date"]:
+            # новый торговый день: сбрасываем дельту
+            with DELTA_LOCK:
+                DELTA_STATE[symbol] = new_state()
+            st["cursor"] = 0
+            st["rows"] = 0
+            st["trade_date"] = new_date
+            st["prev_price"] = None
+            return
+        st["trade_date"] = new_date or st["trade_date"]
+        if len(rows) < 5000:
+            return
+        time.sleep(0.15)
+
+def iss_loop():
+    while True:
+        for s in SYMBOLS:
+            try:
+                iss_poll(s)
             except Exception:
                 pass
+        time.sleep(5)
 
 with DELTA_LOCK:
     for s in SYMBOLS:
         DELTA_STATE.setdefault(s, new_state())
-threading.Thread(target=ws_run, daemon=True).start()
-threading.Thread(target=ws_watchdog, daemon=True).start()
+        ISS_STATE.setdefault(s, new_iss_state())
+threading.Thread(target=iss_loop, daemon=True).start()
 
 @app.route("/api/delta")
 def api_delta():
@@ -287,21 +241,21 @@ def delta_debug():
     with DELTA_LOCK:
         st = DELTA_STATE.get(symbol, {})
         buckets = st.get("buckets", {}).get(tf, {})
-        return jsonify({
+        out = {
             "symbol": symbol,
             "tf": tf,
-            "ws_connected": WS_INFO["connected"],
-            "token_type": WS_INFO["token_type"],
-            "auth_attempts": WS_INFO["auth_attempts"],
-            "sub_errors": WS_INFO["sub_errors"],
-            "last_messages": WS_INFO["last_messages"],
-            "ws_messages_total": WS_INFO["messages"],
-            "ws_last_errors": WS_INFO["errors"],
             "trades_received": st.get("last_count", 0),
-            "sample_trade_from_alor": st.get("sample"),
+            "sample_trade": st.get("sample"),
             "delta_buckets_count": len(buckets),
             "last_3_delta_buckets": sorted(buckets.items())[-3:],
-        })
+        }
+    iss = ISS_STATE.get(symbol, {})
+    out["iss_http_status"] = iss.get("last_status")
+    out["iss_rows_total"] = iss.get("rows")
+    out["iss_cursor"] = iss.get("cursor")
+    out["iss_trade_date"] = iss.get("trade_date")
+    out["iss_errors"] = iss.get("errors")
+    return jsonify(out)
 
 APP_HTML = """<!DOCTYPE html>
 <html lang="ru">
@@ -482,7 +436,7 @@ async function loadChart() {
     const prev = data[data.length - 2] || last;
     const chg = ((last.close - prev.close) / prev.close * 100).toFixed(2);
     const curDelta = deltaMap[last.time] !== undefined ? deltaMap[last.time] : null;
-    let dText = curDelta === null ? "Δ: накапливается" : "Δ бара: " + (curDelta >= 0 ? "+" : "") + curDelta;
+    let dText = curDelta === null ? "Δ: нет сделок в этом баре" : "Δ бара: " + (curDelta >= 0 ? "+" : "") + curDelta;
     info.textContent = curSymbol + ": " + last.close + " (" + chg + "%) | " + dText;
   } catch (e) { info.textContent = "Ошибка: " + e; }
 }
