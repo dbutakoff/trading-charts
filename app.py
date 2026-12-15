@@ -1,14 +1,18 @@
 import os
 import time
+import json
+import uuid
 import sqlite3
 import threading
 import requests
+import websocket
 from flask import Flask, request, jsonify
 
 app = Flask(__name__)
 
 TOKEN_ALOR = os.getenv("TOKEN_ALOR", "74085c60-d875-405f-a0cd-dd8c8961337a")
 BASE_URL = "https://api.alor.ru/md/history"
+WS_URL = "wss://api.alor.ru/mdws"
 HEADERS = {"Authorization": f"Bearer {TOKEN_ALOR}"}
 TFS = [60, 300, 3600, 14400, 86400]
 SYMBOLS = ["SBER", "GAZP", "VTBR", "BRF7", "RIZ6", "GDZ6", "MXZ6", "NGZ6"]
@@ -89,9 +93,15 @@ def api_candles():
     except Exception as e:
         return jsonify({"error": str(e)}), 500
 
-# ===== ДЕЛЬТА (лента сделок) =====
+# ===== ДЕЛЬТА ЧЕРЕЗ WEBSOCKET (лента сделок в реальном времени) =====
 DELTA_LOCK = threading.Lock()
 DELTA_STATE = {}
+GUID2SYM = {}
+WS_INFO = {"connected": False, "last_event": 0, "messages": 0, "errors": []}
+
+def new_state():
+    return {"seen": set(), "last_count": 0, "sample": None,
+            "buckets": {tf: {} for tf in TFS}}
 
 def parse_side(tr):
     s = str(tr.get("side", "")).lower()
@@ -117,45 +127,22 @@ def norm_trade(tr):
         ts = ts // 1000
     return sign, ts, qty
 
-def fetch_trades(symbol, frm, to):
-    url = f"https://api.alor.ru/md/v2/trades/MOEX/{symbol}"
-    variants = [{"from": frm, "to": to}, {"limit": 1000}, {}]
-    last_status = None
-    for params in variants:
-        try:
-            r = requests.get(url, headers=HEADERS, params=params, timeout=10)
-            last_status = r.status_code
-            if r.status_code == 200:
-                data = r.json()
-                if isinstance(data, dict):
-                    for key in ("trades", "data", "items"):
-                        if isinstance(data.get(key), list):
-                            return data[key], last_status
-                    return [], last_status
-                if isinstance(data, list):
-                    return data, last_status
-        except Exception as e:
-            last_status = str(e)
-    return [], last_status
-
-def ingest(symbol, trades):
+def ingest_trade(symbol, tr):
+    nt = norm_trade(tr)
+    if nt is None:
+        return
+    sign, ts, qty = nt
+    key = (tr.get("id"), ts)
     with DELTA_LOCK:
-        st = DELTA_STATE.setdefault(symbol, {"seen": set(), "last_poll": 0,
-                                             "last_status": None, "last_count": 0,
-                                             "sample": None,
-                                             "buckets": {tf: {} for tf in TFS}})
-        for tr in trades:
-            nt = norm_trade(tr)
-            if nt is None:
-                continue
-            sign, ts, qty = nt
-            key = (tr.get("id"), ts)
-            if key in st["seen"]:
-                continue
-            st["seen"].add(key)
-            for tf in TFS:
-                b = ts // tf * tf
-                st["buckets"][tf][b] = st["buckets"][tf].get(b, 0) + sign * qty
+        st = DELTA_STATE.setdefault(symbol, new_state())
+        if key in st["seen"]:
+            return
+        st["seen"].add(key)
+        st["last_count"] += 1
+        st["sample"] = tr
+        for tf in TFS:
+            b = ts // tf * tf
+            st["buckets"][tf][b] = st["buckets"][tf].get(b, 0) + sign * qty
         if len(st["seen"]) > 300000:
             st["seen"].clear()
         for tf in TFS:
@@ -164,34 +151,64 @@ def ingest(symbol, trades):
                 cutoff = sorted(bk.keys())[-3000]
                 st["buckets"][tf] = {k: v for k, v in bk.items() if k >= cutoff}
 
-def poll_symbol(symbol):
-    now = int(time.time())
-    with DELTA_LOCK:
-        st = DELTA_STATE.get(symbol)
-        if not st:
-            return
-        frm = st["last_poll"] - 2 if st["last_poll"] else now - 4 * 3600
-    trades, status = fetch_trades(symbol, frm, now)
-    if trades:
-        ingest(symbol, trades)
-    with DELTA_LOCK:
-        st = DELTA_STATE[symbol]
-        st["last_poll"] = now
-        st["last_status"] = status
-        st["last_count"] = len(trades)
-        if trades:
-            st["sample"] = trades[0]
+def ws_on_open(ws):
+    WS_INFO["connected"] = True
+    WS_INFO["last_event"] = time.time()
+    GUID2SYM.clear()
+    for s in SYMBOLS:
+        guid = str(uuid.uuid4())
+        GUID2SYM[guid] = s
+        ws.send(json.dumps({
+            "opcode": "TradesGetAndSubscribe",
+            "guid": guid,
+            "token": TOKEN_ALOR,
+            "code": s,
+            "exchange": "MOEX",
+            "format": "Simple"
+        }))
 
-def delta_loop():
+def ws_on_message(ws, message):
+    try:
+        msg = json.loads(message)
+    except Exception:
+        return
+    WS_INFO["messages"] += 1
+    WS_INFO["last_event"] = time.time()
+    guid = msg.get("guid")
+    data = msg.get("data")
+    symbol = GUID2SYM.get(guid)
+    if not symbol or data is None:
+        return
+    items = data if isinstance(data, list) else [data]
+    for tr in items:
+        if isinstance(tr, dict):
+            ingest_trade(symbol, tr)
+
+def ws_on_error(ws, error):
+    WS_INFO["connected"] = False
+    WS_INFO["errors"] = (WS_INFO["errors"] + [str(error)])[-5:]
+
+def ws_on_close(ws, code, msg):
+    WS_INFO["connected"] = False
+
+def ws_run():
     while True:
-        with DELTA_LOCK:
-            symbols = list(DELTA_STATE.keys())
-        for s in symbols:
-            try:
-                poll_symbol(s)
-            except Exception:
-                pass
-        time.sleep(7)
+        try:
+            wsock = websocket.WebSocketApp(
+                WS_URL,
+                on_open=ws_on_open,
+                on_message=ws_on_message,
+                on_error=ws_on_error,
+                on_close=ws_on_close)
+            wsock.run_forever(ping_interval=20, ping_timeout=10)
+        except Exception as e:
+            WS_INFO["errors"] = (WS_INFO["errors"] + [str(e)])[-5:]
+        time.sleep(5)
+
+with DELTA_LOCK:
+    for s in SYMBOLS:
+        DELTA_STATE.setdefault(s, new_state())
+threading.Thread(target=ws_run, daemon=True).start()
 
 @app.route("/api/delta")
 def api_delta():
@@ -201,10 +218,7 @@ def api_delta():
     except ValueError:
         tf = 300
     with DELTA_LOCK:
-        st = DELTA_STATE.setdefault(symbol, {"seen": set(), "last_poll": 0,
-                                             "last_status": None, "last_count": 0,
-                                             "sample": None,
-                                             "buckets": {tf2: {} for tf2 in TFS}})
+        st = DELTA_STATE.setdefault(symbol, new_state())
         buckets = dict(st["buckets"].get(tf, {}))
     return jsonify([{"time": k, "delta": v} for k, v in sorted(buckets.items())])
 
@@ -221,24 +235,14 @@ def delta_debug():
         return jsonify({
             "symbol": symbol,
             "tf": tf,
-            "last_http_status": st.get("last_status"),
-            "trades_in_last_poll": st.get("last_count"),
+            "ws_connected": WS_INFO["connected"],
+            "ws_messages_total": WS_INFO["messages"],
+            "ws_last_errors": WS_INFO["errors"],
+            "trades_received": st.get("last_count", 0),
             "sample_trade_from_alor": st.get("sample"),
-            "unique_trades_seen": len(st.get("seen", ())),
             "delta_buckets_count": len(buckets),
             "last_3_delta_buckets": sorted(buckets.items())[-3:],
         })
-
-def boot_delta():
-    with DELTA_LOCK:
-        for s in SYMBOLS:
-            DELTA_STATE.setdefault(s, {"seen": set(), "last_poll": 0,
-                                       "last_status": None, "last_count": 0,
-                                       "sample": None,
-                                       "buckets": {tf: {} for tf in TFS}})
-    threading.Thread(target=delta_loop, daemon=True).start()
-
-boot_delta()
 
 APP_HTML = """<!DOCTYPE html>
 <html lang="ru">
@@ -419,12 +423,12 @@ async function loadChart() {
     const prev = data[data.length - 2] || last;
     const chg = ((last.close - prev.close) / prev.close * 100).toFixed(2);
     const curDelta = deltaMap[last.time] !== undefined ? deltaMap[last.time] : null;
-    let dText = curDelta === null ? "Δ: нет данных" : "Δ бара: " + (curDelta >= 0 ? "+" : "") + curDelta;
+    let dText = curDelta === null ? "Δ: накапливается с момента старта" : "Δ бара: " + (curDelta >= 0 ? "+" : "") + curDelta;
     info.textContent = curSymbol + ": " + last.close + " (" + chg + "%) | " + dText;
   } catch (e) { info.textContent = "Ошибка: " + e; }
 }
 
-// ===== СДЕЛКИ (только чтение, журнал заполняет агент) =====
+// ===== СДЕЛКИ (журнал заполняет агент) =====
 function calc(t) {
   const dir = t.direction === "long" ? 1 : -1;
   const riskPts = Math.abs(t.entry - t.stop);
@@ -445,7 +449,7 @@ async function loadTrades() {
   const tbody = document.querySelector("#tradesTable tbody");
   tbody.innerHTML = "";
   if (trades.length === 0) {
-    tbody.innerHTML = '<tr><td colspan="11" style="text-align:center;color:#8b949e">Пока пусто. Сделки появится после запуска паттерн-движка агента.</td></tr>';
+    tbody.innerHTML = '<tr><td colspan="11" style="text-align:center;color:#8b949e">Пока пусто. Сделки появятся после запуска паттерн-движка агента.</td></tr>';
   }
   trades.forEach(t => {
     const c = calc(t);
