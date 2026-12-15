@@ -13,6 +13,7 @@ app = Flask(__name__)
 TOKEN_ALOR = os.getenv("TOKEN_ALOR", "74085c60-d875-405f-a0cd-dd8c8961337a")
 BASE_URL = "https://api.alor.ru/md/history"
 WS_URL = "wss://api.alor.ru/ws"
+AUTH_URL = "https://api.alor.ru/auth/refresh"
 HEADERS = {"Authorization": f"Bearer {TOKEN_ALOR}"}
 TFS = [60, 300, 3600, 14400, 86400]
 SYMBOLS = ["SBER", "GAZP", "VTBR", "BRF7", "RIZ6", "GDZ6", "MXZ6", "NGZ6"]
@@ -107,25 +108,25 @@ def new_state():
             "buckets": {tf: {} for tf in TFS}}
 
 def get_jwt():
+    """Пробуем 4 способа обмена токена на JWT, первый успешный запоминаем."""
     attempts = []
-    try:
-        r = requests.post("https://api.alor.ru/auth/refresh",
-                          params={"token": TOKEN_ALOR}, timeout=10)
-        attempts.append({"method": "params", "status": r.status_code})
-        if r.status_code == 200 and r.json().get("token"):
-            WS_INFO["auth_attempts"] = attempts
-            return r.json()["token"]
-    except Exception as e:
-        attempts.append({"method": "params", "error": str(e)})
-    try:
-        r = requests.post("https://api.alor.ru/auth/refresh",
-                          json={"token": TOKEN_ALOR}, timeout=10)
-        attempts.append({"method": "json", "status": r.status_code})
-        if r.status_code == 200 and r.json().get("token"):
-            WS_INFO["auth_attempts"] = attempts
-            return r.json()["token"]
-    except Exception as e:
-        attempts.append({"method": "json", "error": str(e)})
+    candidates = [
+        ("GET_params",  "GET",  {"params": {"token": TOKEN_ALOR}}),
+        ("POST_json",   "POST", {"json": {"token": TOKEN_ALOR}}),
+        ("POST_params", "POST", {"params": {"token": TOKEN_ALOR}}),
+        ("GET_header",  "GET",  {"headers": {"Authorization": f"Bearer {TOKEN_ALOR}"}}),
+    ]
+    for name, method, kw in candidates:
+        try:
+            r = requests.request(method, AUTH_URL, timeout=10, **kw)
+            attempts.append({"m": name, "s": r.status_code})
+            if r.status_code == 200:
+                tok = r.json().get("token")
+                if tok:
+                    WS_INFO["auth_attempts"] = attempts
+                    return tok
+        except Exception as e:
+            attempts.append({"m": name, "e": str(e)[:80]})
     WS_INFO["auth_attempts"] = attempts
     return None
 
