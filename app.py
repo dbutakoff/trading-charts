@@ -1,19 +1,26 @@
 import os
 import time
+import json
+import uuid
 import sqlite3
 import threading
 import requests
+import websocket
+from datetime import datetime, timezone, timedelta
 from flask import Flask, request, jsonify
 
 app = Flask(__name__)
 
 TOKEN_ALOR = os.getenv("TOKEN_ALOR", "74085c60-d875-405f-a0cd-dd8c8961337a")
 BASE_URL = "https://api.alor.ru/md/history"
+WS_URL = "wss://api.alor.ru/ws"
 HEADERS = {"Authorization": f"Bearer {TOKEN_ALOR}"}
 TFS = [60, 300, 3600, 14400, 86400]
 TF_NAMES = {60: "1м", 300: "5м", 3600: "1ч", 14400: "4ч", 86400: "1д"}
 SYMBOLS = ["SBER", "GAZP", "VTBR", "BRF7", "RIZ6", "GDZ6", "MXZ6", "NGZ6"]
-STRATEGIES = ["breakout_volume"]  # список стратегий; №1 — перебой объема
+STRATEGIES = ["breakout_volume"]
+MSK = timezone(timedelta(hours=3))
+CHART_DAYS = {60: 2, 300: 10, 3600: 30, 14400: 180, 86400: 365}
 
 DB_DIR = "/data" if os.path.isdir("/data") else "."
 DB_PATH = os.path.join(DB_DIR, "trades.db")
@@ -80,17 +87,26 @@ def trades_delete(tid):
     return jsonify({"ok": True})
 
 # ===== СВЕЧИ =====
-def fetch_candles(symbol, tf, days_back):
-    """Загружает свечи с биржи. Для больших периодов делает несколько запросов."""
-    now = int(time.time())
-    need_from = now - days_back * 86400
-    max_chunk = tf * 500  # максимум 500 баров за запрос
+def dedupe_sort(candles):
+    seen = set()
+    out = []
+    for c in candles:
+        t = c.get("time")
+        if t is None or t in seen:
+            continue
+        seen.add(t)
+        out.append(c)
+    out.sort(key=lambda c: c["time"])
+    return out
+
+def fetch_candles_range(symbol, tf, from_ts, to_ts):
+    max_chunk = tf * 500
     chunks = []
-    cur_from = need_from
-    while cur_from < now:
-        cur_to = min(cur_from + max_chunk, now)
+    cur = from_ts
+    while cur < to_ts:
+        cur_to = min(cur + max_chunk, to_ts)
         params = {"symbol": symbol, "exchange": "MOEX",
-                  "from": cur_from, "to": cur_to, "tf": tf}
+                  "from": cur, "to": cur_to, "tf": tf}
         try:
             r = requests.get(BASE_URL, headers=HEADERS, params=params, timeout=15)
             if r.status_code != 200:
@@ -101,10 +117,10 @@ def fetch_candles(symbol, tf, days_back):
                 if h:
                     chunks.extend(h)
         except Exception as e:
-            print(f"fetch_candles err: {e}")
-        cur_from = cur_to
+            print(f"fetch err: {e}")
+        cur = cur_to
         time.sleep(0.1)
-    return chunks
+    return dedupe_sort(chunks)
 
 @app.route("/api/candles")
 def api_candles():
@@ -113,31 +129,216 @@ def api_candles():
         tf = int(request.args.get("tf", 300))
     except ValueError:
         tf = 300
-    days = 15 if tf <= 3600 else 180
-    candles = fetch_candles(symbol, tf, days)
-    return jsonify(candles)
+    now = int(time.time())
+    days = CHART_DAYS.get(tf, 30)
+    return jsonify(fetch_candles_range(symbol, tf, now - days * 86400, now))
 
-@app.route("/api/candles/range")
-def api_candles_range():
+# ===== АВТОРИЗАЦИЯ: refresh -> JWT =====
+WS_INFO = {"connected": False, "messages": 0, "errors": [], "token_type": "none",
+           "auth_attempts": [], "sub_errors": [], "last_messages": []}
+
+def get_jwt():
+    attempts = []
+    candidates = [
+        ("POST /auth/authorize json",  "https://api.alor.ru/auth/authorize", "json"),
+        ("POST /auth/authorize param", "https://api.alor.ru/auth/authorize", "param"),
+        ("POST /authorize json",       "https://api.alor.ru/authorize", "json"),
+        ("POST /authorize param",      "https://api.alor.ru/authorize", "param"),
+        ("POST /auth/refresh json",    "https://api.alor.ru/auth/refresh", "json"),
+    ]
+    for name, url, mode in candidates:
+        try:
+            if mode == "json":
+                r = requests.post(url, json={"token": TOKEN_ALOR}, timeout=10)
+            else:
+                r = requests.post(url, params={"token": TOKEN_ALOR}, timeout=10)
+            attempts.append({"m": name, "s": r.status_code})
+            if r.status_code == 200:
+                tok = r.json().get("token") or r.json().get("accessToken")
+                if tok:
+                    WS_INFO["auth_attempts"] = attempts
+                    return tok
+        except Exception as e:
+            attempts.append({"m": name, "e": str(e)[:60]})
+    WS_INFO["auth_attempts"] = attempts
+    return None
+
+# ===== ДЕЛЬТА ЧЕРЕЗ WEBSOCKET =====
+DELTA_LOCK = threading.Lock()
+DELTA_STATE = {}
+GUID2SYM = {}
+CURRENT_WS = None
+
+def new_state():
+    return {"seen": set(), "last_count": 0, "sample": None,
+            "buckets": {tf: {} for tf in TFS}}
+
+def norm_trade(tr):
+    s = str(tr.get("side", "")).lower()
+    if s in ("b", "buy"):
+        sign = 1
+    elif s in ("s", "sell"):
+        sign = -1
+    else:
+        return None
+    ts = tr.get("timestamp") or tr.get("ts") or tr.get("time")
+    if ts is None or isinstance(ts, str):
+        return None
+    try:
+        ts = int(ts)
+        qty = float(tr.get("qty") or tr.get("volume") or tr.get("q") or 0)
+    except (ValueError, TypeError):
+        return None
+    if ts > 10 ** 12:
+        ts = ts // 1000
+    return sign, ts, qty
+
+def ingest_trade(symbol, tr):
+    nt = norm_trade(tr)
+    if nt is None:
+        return
+    sign, ts, qty = nt
+    key = (tr.get("id"), ts)
+    with DELTA_LOCK:
+        st = DELTA_STATE.setdefault(symbol, new_state())
+        if key in st["seen"]:
+            return
+        st["seen"].add(key)
+        st["last_count"] += 1
+        st["sample"] = tr
+        for tf in TFS:
+            b = ts // tf * tf
+            st["buckets"][tf][b] = st["buckets"][tf].get(b, 0) + sign * qty
+        if len(st["seen"]) > 300000:
+            st["seen"].clear()
+        for tf in TFS:
+            bk = st["buckets"][tf]
+            if len(bk) > 5000:
+                cutoff = sorted(bk.keys())[-3000]
+                st["buckets"][tf] = {k: v for k, v in bk.items() if k >= cutoff}
+
+def ws_on_open(ws):
+    global CURRENT_WS
+    CURRENT_WS = ws
+    WS_INFO["connected"] = True
+    GUID2SYM.clear()
+    token = WS_INFO.get("jwt") or TOKEN_ALOR
+    for s in SYMBOLS:
+        guid = str(uuid.uuid4())
+        GUID2SYM[guid] = s
+        ws.send(json.dumps({
+            "opcode": "TradesGetAndSubscribe",
+            "guid": guid,
+            "token": token,
+            "code": s,
+            "exchange": "MOEX",
+            "format": "Simple"
+        }))
+
+def ws_on_message(ws, message):
+    WS_INFO["messages"] += 1
+    WS_INFO["last_messages"] = (WS_INFO["last_messages"] + [message[:200]])[-5:]
+    try:
+        msg = json.loads(message)
+    except Exception:
+        return
+    code = msg.get("httpCode")
+    if code is not None and code != 200:
+        WS_INFO["sub_errors"] = (WS_INFO["sub_errors"] + [message[:200]])[-5:]
+        return
+    guid = msg.get("guid")
+    data = msg.get("data")
+    symbol = GUID2SYM.get(guid)
+    if not symbol or data is None:
+        return
+    items = data if isinstance(data, list) else [data]
+    for tr in items:
+        if isinstance(tr, dict):
+            ingest_trade(symbol, tr)
+
+def ws_on_error(ws, error):
+    WS_INFO["connected"] = False
+    WS_INFO["errors"] = (WS_INFO["errors"] + [str(error)[:80]])[-5:]
+
+def ws_on_close(ws, code, msg):
+    WS_INFO["connected"] = False
+
+def ws_run():
+    while True:
+        jwt = get_jwt()
+        if jwt:
+            WS_INFO["jwt"] = jwt
+            WS_INFO["token_type"] = "jwt"
+        else:
+            WS_INFO["jwt"] = None
+            WS_INFO["token_type"] = "refresh-uuid"
+        try:
+            wsock = websocket.WebSocketApp(
+                WS_URL,
+                on_open=ws_on_open,
+                on_message=ws_on_message,
+                on_error=ws_on_error,
+                on_close=ws_on_close)
+            wsock.run_forever()
+        except Exception as e:
+            WS_INFO["errors"] = (WS_INFO["errors"] + [str(e)[:80]])[-5:]
+        time.sleep(5)
+
+def ws_watchdog():
+    while True:
+        time.sleep(25 * 60)
+        jwt = get_jwt()
+        if jwt:
+            WS_INFO["jwt"] = jwt
+        if CURRENT_WS:
+            try:
+                CURRENT_WS.close()
+            except Exception:
+                pass
+
+with DELTA_LOCK:
+    for s in SYMBOLS:
+        DELTA_STATE.setdefault(s, new_state())
+threading.Thread(target=ws_run, daemon=True).start()
+threading.Thread(target=ws_watchdog, daemon=True).start()
+
+@app.route("/api/delta")
+def api_delta():
     symbol = request.args.get("symbol", "SBER")
     try:
         tf = int(request.args.get("tf", 300))
-        days = int(request.args.get("days", 180))
     except ValueError:
-        return jsonify({"error": "bad params"}), 400
-    candles = fetch_candles(symbol, tf, days)
-    return jsonify(candles)
+        tf = 300
+    with DELTA_LOCK:
+        st = DELTA_STATE.setdefault(symbol, new_state())
+        buckets = dict(st["buckets"].get(tf, {}))
+    return jsonify([{"time": k, "delta": v} for k, v in sorted(buckets.items())])
+
+@app.route("/api/delta_debug")
+def delta_debug():
+    symbol = request.args.get("symbol", "SBER")
+    try:
+        tf = int(request.args.get("tf", 300))
+    except ValueError:
+        tf = 300
+    with DELTA_LOCK:
+        st = DELTA_STATE.get(symbol, {})
+        buckets = st.get("buckets", {}).get(tf, {})
+        return jsonify({
+            "symbol": symbol, "tf": tf,
+            "ws_connected": WS_INFO["connected"],
+            "token_type": WS_INFO["token_type"],
+            "auth_attempts": WS_INFO["auth_attempts"],
+            "sub_errors": WS_INFO["sub_errors"],
+            "ws_messages_total": WS_INFO["messages"],
+            "trades_received": st.get("last_count", 0),
+            "sample_trade": st.get("sample"),
+            "delta_buckets_count": len(buckets),
+            "last_3_delta_buckets": sorted(buckets.items())[-3:],
+        })
 
 # ===== БЭКТЕСТ =====
 def strategy_breakout_volume(candles):
-    """Стратегия №1: перебой объема.
-    - Сигнал: объем свечи > 2× среднего за предыдущие 20 свечей
-    - Вход: открытие следующей свечи
-    - Направление: бычья (close>open) → лонг, медвежья → шорт
-    - Стоп: low для лонга / high для шорта
-    - Тейк: R:R = 2
-    - Выход: по достижению стопа или тейка первым
-    """
     trades = []
     for i in range(21, len(candles) - 1):
         window = candles[i-20:i]
@@ -160,7 +361,6 @@ def strategy_breakout_volume(candles):
             if risk <= 0:
                 continue
             target = entry - risk * 2
-        # ищем выход в последующих свечах
         exit_price = None
         exit_time = None
         for j in range(i+1, min(i+120, len(candles))):
@@ -187,11 +387,17 @@ def strategy_breakout_volume(candles):
             "stop": stop, "target": target, "direction": direction,
             "exit_time": exit_time, "exit_price": exit_price,
             "result_r": round(r_mult, 2),
-            "note": f"сигнал на свече {time.strftime('%d.%m %H:%M', time.localtime(c['time']))}"
+            "note": "сигнал " + datetime.fromtimestamp(c["time"], MSK).strftime("%d.%m %H:%M")
         })
     return trades
 
 STRATEGY_FN = {"breakout_volume": strategy_breakout_volume}
+
+def date_to_ts(date_str, end_of_day=False):
+    dt = datetime.strptime(date_str, "%Y-%m-%d").replace(tzinfo=MSK)
+    if end_of_day:
+        dt = dt + timedelta(days=1) - timedelta(seconds=1)
+    return int(dt.timestamp())
 
 @app.route("/api/backtest", methods=["POST"])
 def run_backtest():
@@ -199,11 +405,17 @@ def run_backtest():
     symbol = d.get("symbol", "SBER")
     strategy = d.get("strategy", "breakout_volume")
     tf = int(d.get("tf", 300))
-    period = d.get("period", "180d")
+    from_date = d.get("from_date")
+    to_date = d.get("to_date")
     if strategy not in STRATEGY_FN:
         return jsonify({"error": "unknown strategy"}), 400
-    days = 180 if period == "180d" else 7 if period == "7d" else 30
-    candles = fetch_candles(symbol, tf, days)
+    if not from_date or not to_date:
+        return jsonify({"error": "нужны даты периода"}), 400
+    from_ts = date_to_ts(from_date)
+    to_ts = min(date_to_ts(to_date, end_of_day=True), int(time.time()))
+    if to_ts <= from_ts:
+        return jsonify({"error": "некорректный период"}), 400
+    candles = fetch_candles_range(symbol, tf, from_ts, to_ts)
     if len(candles) < 30:
         return jsonify({"error": "недостаточно данных", "got": len(candles)}), 400
     trades = STRATEGY_FN[strategy](candles)
@@ -215,23 +427,25 @@ def run_backtest():
     pl = abs(sum(t["result_r"] for t in losses))
     pf = pw / pl if pl > 0 else None
     wr = len(wins) / len(trades) * 100 if trades else 0
+    period_label = f"{from_date}..{to_date}"
     conn = get_db()
-    conn.execute("INSERT INTO backtest_runs VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-                 (run_id, strategy, symbol, tf, period,
-                  time.strftime("%Y-%m-%d %H:%M:%S"),
-                  len(trades), len(wins), len(losses), total,
-                  pf, wr))
+    conn.execute(
+        "INSERT INTO backtest_runs (id, strategy, symbol, tf, period, started, total_trades, wins, losses, total_pnl, pf, winrate) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+        (run_id, strategy, symbol, tf, period_label,
+         time.strftime("%Y-%m-%d %H:%M:%S"),
+         len(trades), len(wins), len(losses), total, pf, wr))
     for t in trades:
         conn.execute(
             "INSERT INTO backtest_trades (run_id, strategy, symbol, tf, direction, entry_time, entry, stop, target, exit_time, exit_price, result_r, result_rub, note) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (run_id, strategy, symbol, tf, t["direction"],
              t["entry_time"], t["entry"], t["stop"], t["target"],
              t["exit_time"], t["exit_price"], t["result_r"],
-             t["result_r"] * 1000, t["note"]))  # rub - условно
+             t["result_r"] * 1000, t["note"]))
     conn.commit()
     conn.close()
     return jsonify({
-        "run_id": run_id, "trades": trades,
+        "run_id": run_id, "trades": trades, "symbol": symbol, "tf": tf,
+        "candles_loaded": len(candles),
         "stats": {"total": len(trades), "wins": len(wins),
                   "losses": len(losses), "winrate": round(wr, 1),
                   "pf": round(pf, 2) if pf is not None else None,
@@ -244,11 +458,6 @@ def backtest_history():
     rows = conn.execute("SELECT * FROM backtest_runs ORDER BY started DESC LIMIT 20").fetchall()
     conn.close()
     return jsonify([dict(r) for r in rows])
-
-@app.route("/api/meta")
-def api_meta():
-    return jsonify({"symbols": SYMBOLS, "strategies": STRATEGIES,
-                    "tf_names": TF_NAMES})
 
 APP_HTML = r"""<!DOCTYPE html>
 <html lang="ru">
@@ -265,7 +474,6 @@ APP_HTML = r"""<!DOCTYPE html>
   nav button.active { background:#1f6feb; border-color:#388bfd; }
   select, button, input { background:#21262d; color:#e5e7eb; border:1px solid #30363d; border-radius:6px; padding:7px 10px; font-size:14px; }
   button.active2 { background:#238636; border-color:#2ea043; }
-  button.danger { background:#da3633; border-color:#f85149; }
   button.run { background:#1f6feb; border-color:#388bfd; }
   label { font-size:13px; color:#9aa4b2; }
   #info { margin-left:auto; font-size:14px; color:#9aa4b2; }
@@ -312,7 +520,6 @@ APP_HTML = r"""<!DOCTYPE html>
 
 <div id="chartWrap"><div id="chart"></div></div>
 
-<!-- ========== СТРАТЕГИЯ ========== -->
 <div id="strategyWrap" class="wrap" style="display:none">
   <div class="card">
     <h3>🧪 Запустить бэктест стратегии</h3>
@@ -332,21 +539,16 @@ APP_HTML = r"""<!DOCTYPE html>
           <option value="86400">1 день</option>
         </select>
       </div>
-      <div><small>Период</small>
-        <select id="b_period">
-          <option value="7d">7 дней</option>
-          <option value="30d">30 дней</option>
-          <option value="180d" selected>180 дней</option>
-        </select>
-      </div>
+      <div><small>С даты</small><input type="date" id="b_from"></div>
+      <div><small>По дату</small><input type="date" id="b_to"></div>
       <button type="submit" class="run">▶ Запустить</button>
     </form>
     <small id="bt_status" style="display:block;margin-top:8px;"></small>
   </div>
-
   <div class="card" id="btResultCard" style="display:none">
     <h3>📈 Результаты бэктеста</h3>
     <div class="bt-stat" id="bt_stats"></div>
+    <div style="margin-top:10px;"><button class="run" onclick="showOnChart()">📊 Показать сделки на графике</button></div>
     <div style="margin-top:12px;">
       <table id="btTradesTable">
         <thead><tr><th>Вход</th><th>Напр.</th><th>Цена входа</th><th>Стоп</th><th>Цель</th><th>Выход</th><th>R</th></tr></thead>
@@ -354,7 +556,6 @@ APP_HTML = r"""<!DOCTYPE html>
       </table>
     </div>
   </div>
-
   <div class="card">
     <h3>📚 История запусков</h3>
     <table id="btHistory">
@@ -364,7 +565,6 @@ APP_HTML = r"""<!DOCTYPE html>
   </div>
 </div>
 
-<!-- ========== РУЧНЫЕ СДЕЛКИ ========== -->
 <div id="tradesWrap" class="wrap" style="display:none">
   <div class="card">
     <h3>📊 Статистика (журнал)</h3>
@@ -383,17 +583,28 @@ APP_HTML = r"""<!DOCTYPE html>
 const SYMBOLS = ["SBER","GAZP","VTBR","BRF7","RIZ6","GDZ6","MXZ6","NGZ6"];
 const TF_NAMES = {60:"1м", 300:"5м", 3600:"1ч", 14400:"4ч", 86400:"1д"};
 let curSymbol = "SBER", curTf = 300, curType = "ohlc", curTab = "chart";
-let backtestTrades = []; // сделки последнего бэктеста для отрисовки на графике
+let backtestTrades = [], backtestMeta = null;
 
-// ===== ПОПУЛЯЦИЯ СПИСКОВ =====
 const sel = document.getElementById("symbol");
 const bsel = document.getElementById("b_symbol");
 SYMBOLS.forEach(s => { sel.appendChild(new Option(s, s)); bsel.appendChild(new Option(s, s)); });
 sel.onchange = () => { curSymbol = sel.value; loadChart(); };
 
+// даты по умолчанию для бэктеста: сегодня и -180 дней
+(function(){
+  const now = new Date();
+  const past = new Date(now.getTime() - 180*86400000);
+  document.getElementById("b_to").value = now.toISOString().slice(0,10);
+  document.getElementById("b_from").value = past.toISOString().slice(0,10);
+})();
+
+function setTfButtons(tf) {
+  document.querySelectorAll("#tfs button").forEach(x => {
+    x.classList.toggle("active2", parseInt(x.dataset.tf) === tf);
+  });
+}
 document.querySelectorAll("#tfs button").forEach(b => b.onclick = () => {
-  document.querySelectorAll("#tfs button").forEach(x => x.classList.remove("active2"));
-  b.classList.add("active2");
+  setTfButtons(parseInt(b.dataset.tf));
   curTf = parseInt(b.dataset.tf);
   loadChart();
 });
@@ -407,7 +618,6 @@ function setType(t) {
   loadChart();
 }
 
-// ===== ПЕРЕКЛЮЧЕНИЕ ВКЛАДОК =====
 function switchTab(tab) {
   curTab = tab;
   document.getElementById("tabChart").classList.toggle("active", tab === "chart");
@@ -425,28 +635,43 @@ document.getElementById("tabChart").onclick = () => switchTab("chart");
 document.getElementById("tabStrategy").onclick = () => switchTab("strategy");
 document.getElementById("tabTrades").onclick = () => switchTab("trades");
 
-// ===== ФОРМАТИРОВАНИЕ МЕТКИ ВРЕМЕНИ ПОД ТФ =====
-function fmtTsForTf(ts, tf) {
-  const d = new Date(ts * 1000), p = n => n < 10 ? "0" + n : n;
-  const day = p(d.getDate()), mon = p(d.getMonth() + 1);
-  const hh = p(d.getHours()), mm = p(d.getMinutes());
-  const months = ["янв","фев","мар","апр","май","июн","июл","авг","сен","окт","ноя","дек"];
-  if (tf === 86400) return day + " " + months[d.getMonth()];           // 1д: 15 дек
-  if (tf === 14400 || tf === 3600) return day + " " + months[d.getMonth()] + " " + hh + ":00"; // 1ч/4ч: 15 дек 14:00
-  return hh + ":" + mm;                                               // 1м/5м: 14:35
+function showOnChart() {
+  if (backtestMeta) {
+    curSymbol = backtestMeta.symbol;
+    sel.value = curSymbol;
+    curTf = backtestMeta.tf;
+    setTfButtons(curTf);
+  }
+  switchTab("chart");
 }
 
-// ===== ГЛАВНАЯ ФУНКЦИЯ ОТРИСОВКИ =====
+// уникальные подписи: дата + время (иначе бары разных дней склеиваются)
+function fmtTsForTf(ts, tf) {
+  const d = new Date(ts * 1000), p = n => n < 10 ? "0" + n : n;
+  const dd = p(d.getDate()), mm = p(d.getMonth() + 1), yy = String(d.getFullYear()).slice(2);
+  const hh = p(d.getHours()), mi = p(d.getMinutes());
+  if (tf === 86400) return dd + "." + mm + "." + yy;
+  if (tf === 14400 || tf === 3600) return dd + "." + mm + " " + hh + ":00";
+  return dd + "." + mm + " " + hh + ":" + mi;
+}
+
 async function loadChart() {
   const info = document.getElementById("info");
   info.textContent = "Загрузка...";
   try {
-    const resC = await fetch("/api/candles?symbol=" + curSymbol + "&tf=" + curTf);
+    const [resC, resD] = await Promise.all([
+      fetch("/api/candles?symbol=" + curSymbol + "&tf=" + curTf),
+      fetch("/api/delta?symbol=" + curSymbol + "&tf=" + curTf)
+    ]);
     if (!resC.ok) { info.textContent = "Ошибка: " + resC.status; return; }
     const data = await resC.json();
+    let deltaList = [];
+    if (resD.ok) deltaList = await resD.json();
     if (!Array.isArray(data) || data.length === 0) { info.textContent = "Нет данных"; return; }
 
     const labels = data.map(c => fmtTsForTf(c.time, curTf));
+    const deltaMap = {};
+    deltaList.forEach(d => { deltaMap[d.time] = d.delta; });
     const up = "#26a69a", dn = "#ef5350";
 
     const price = {
@@ -463,50 +688,51 @@ async function loadChart() {
       marker: { color: data.map(c => c.close >= c.open ? "rgba(38,166,154,0.6)" : "rgba(239,83,80,0.6)") },
       xaxis: "x", yaxis: "y2", hoverinfo: "y", name: "Объем"
     };
+    const deltaY = data.map(c => deltaMap[c.time] !== undefined ? deltaMap[c.time] : null);
+    const delta = {
+      x: labels, y: deltaY, type: "bar",
+      marker: { color: deltaY.map(v => v === null ? "#21262d" : (v >= 0 ? "rgba(38,166,154,0.9)" : "rgba(239,83,80,0.9)")) },
+      xaxis: "x", yaxis: "y3", hoverinfo: "y", name: "Дельта"
+    };
 
-    const traces = [price, vol];
+    const traces = [price, vol, delta];
+    let btNote = "";
 
-    // ===== ОТРИСОВКА СДЕЛОК БЭКТЕСТА =====
-    if (backtestTrades.length > 0) {
-      // Индексы сделок на текущих данных графика
+    // маркеры сделок бэктеста (только если инструмент/ТФ совпадают)
+    if (backtestTrades.length > 0 && backtestMeta &&
+        backtestMeta.symbol === curSymbol && backtestMeta.tf === curTf) {
       const time2idx = {};
       data.forEach((c, i) => { time2idx[c.time] = i; });
       const longs = backtestTrades.filter(t => t.direction === "long" && time2idx[t.entry_time] !== undefined);
       const shorts = backtestTrades.filter(t => t.direction === "short" && time2idx[t.entry_time] !== undefined);
-      if (longs.length > 0) {
-        traces.push({
-          type: "scatter", mode: "markers",
-          x: longs.map(t => labels[time2idx[t.entry_time]]),
-          y: longs.map(t => t.entry),
-          marker: { symbol: "triangle-up", size: 14, color: up, line: { color: "#fff", width: 1 } },
-          name: "Лонг вход", hoverinfo: "text",
-          text: longs.map(t => "Лонг вход " + t.entry + " → цель " + t.target + "<br>" + t.note)
-        });
-      }
-      if (shorts.length > 0) {
-        traces.push({
-          type: "scatter", mode: "markers",
-          x: shorts.map(t => labels[time2idx[t.entry_time]]),
-          y: shorts.map(t => t.entry),
-          marker: { symbol: "triangle-down", size: 14, color: dn, line: { color: "#fff", width: 1 } },
-          name: "Шорт вход", hoverinfo: "text",
-          text: shorts.map(t => "Шорт вход " + t.entry + " → цель " + t.target + "<br>" + t.note)
-        });
-      }
-      // крестики — выходы
+      if (longs.length > 0) traces.push({
+        type: "scatter", mode: "markers",
+        x: longs.map(t => labels[time2idx[t.entry_time]]),
+        y: longs.map(t => t.entry),
+        marker: { symbol: "triangle-up", size: 14, color: up, line: { color: "#fff", width: 1 } },
+        name: "Лонг вход", hoverinfo: "text",
+        text: longs.map(t => "🟢 Лонг вход " + t.entry + "<br>стоп " + t.stop + " / цель " + t.target + "<br>" + t.note)
+      });
+      if (shorts.length > 0) traces.push({
+        type: "scatter", mode: "markers",
+        x: shorts.map(t => labels[time2idx[t.entry_time]]),
+        y: shorts.map(t => t.entry),
+        marker: { symbol: "triangle-down", size: 14, color: dn, line: { color: "#fff", width: 1 } },
+        name: "Шорт вход", hoverinfo: "text",
+        text: shorts.map(t => "🔴 Шорт вход " + t.entry + "<br>стоп " + t.stop + " / цель " + t.target + "<br>" + t.note)
+      });
       const exits = backtestTrades.filter(t => time2idx[t.exit_time] !== undefined);
-      if (exits.length > 0) {
-        traces.push({
-          type: "scatter", mode: "markers",
-          x: exits.map(t => labels[time2idx[t.exit_time]]),
-          y: exits.map(t => t.exit_price),
-          marker: { symbol: "x", size: 12,
-                    color: exits.map(t => t.result_r > 0 ? up : dn),
-                    line: { color: "#fff", width: 1 } },
-          name: "Выход", hoverinfo: "text",
-          text: exits.map(t => "Выход " + t.exit_price + " (" + (t.result_r > 0 ? "+" : "") + t.result_r + "R)")
-        });
-      }
+      if (exits.length > 0) traces.push({
+        type: "scatter", mode: "markers",
+        x: exits.map(t => labels[time2idx[t.exit_time]]),
+        y: exits.map(t => t.exit_price),
+        marker: { symbol: "x", size: 12,
+                  color: exits.map(t => t.result_r > 0 ? up : dn),
+                  line: { color: "#fff", width: 1 } },
+        name: "Выход", hoverinfo: "text",
+        text: exits.map(t => "✕ Выход " + t.exit_price + " (" + (t.result_r > 0 ? "+" : "") + t.result_r + "R)")
+      });
+      btNote = " | Бэктест: " + backtestTrades.length + " сделок";
     }
 
     const layout = {
@@ -516,26 +742,22 @@ async function loadChart() {
       showlegend: backtestTrades.length > 0,
       legend: { orientation: "h", y: 1.02, x: 0 },
       hovermode: "x unified", dragmode: "pan",
-      // ===== CROSSHAIR (пунктирные линии) =====
       xaxis: {
-        type: "category", anchor: "y2", tickangle: 0,
+        type: "category", anchor: "y3", tickangle: 0,
         gridcolor: "#1f2937", tickfont: { size: 10 },
         rangeslider: { visible: false },
-        showspikes: true, spikemode: "across", spikedash: "dot",
-        spikecolor: "#58a6ff", spikethickness: 1
+        showspikes: true, spikemode: "toaxis", spikesnap: "cursor",
+        spikedash: "dot", spikecolor: "#58a6ff", spikethickness: 1
       },
       yaxis: {
-        domain: [0.25, 1], anchor: "x",
+        domain: [0.42, 1], anchor: "x",
         gridcolor: "#1f2937", side: "right", tickfont: { size: 11 },
-        showspikes: true, spikemode: "across", spikedash: "dot",
-        spikecolor: "#58a6ff", spikethickness: 1
+        showspikes: true, spikemode: "toaxis", spikesnap: "cursor",
+        spikedash: "dot", spikecolor: "#58a6ff", spikethickness: 1
       },
-      yaxis3: { overlaying: "y", side: "left", showgrid: false, tickfont: { size: 11 },
-                showspikes: false },
-      yaxis2: {
-        domain: [0, 0.2], anchor: "x",
-        gridcolor: "#1f2937", tickfont: { size: 9 }, side: "left"
-      }
+      yaxis4: { overlaying: "y", side: "left", showgrid: false, tickfont: { size: 11 } },
+      yaxis2: { domain: [0.24, 0.38], anchor: "x", gridcolor: "#1f2937", tickfont: { size: 9 }, side: "left" },
+      yaxis3: { domain: [0, 0.18], anchor: "x", gridcolor: "#1f2937", zeroline: true, zerolinecolor: "#30363d", tickfont: { size: 9 }, side: "left" }
     };
 
     Plotly.react("chart", traces, layout,
@@ -544,17 +766,18 @@ async function loadChart() {
     const last = data[data.length - 1];
     const prev = data[data.length - 2] || last;
     const chg = ((last.close - prev.close) / prev.close * 100).toFixed(2);
-    info.textContent = curSymbol + ": " + last.close + " (" + chg + "%)" +
-      (backtestTrades.length > 0 ? " | Бэктест: " + backtestTrades.length + " сделок" : "");
+    const curDelta = deltaMap[last.time] !== undefined ? deltaMap[last.time] : null;
+    let dText = curDelta === null ? "Δ: накапливается" : "Δ: " + (curDelta >= 0 ? "+" : "") + curDelta;
+    info.textContent = curSymbol + ": " + last.close + " (" + chg + "%) | " + dText + btNote;
   } catch (e) { info.textContent = "Ошибка: " + e; }
 }
 
-// ===== БЭКТЕСТ =====
+// ===== БЭКТЕСТ UI =====
 document.getElementById("btForm").onsubmit = async (e) => {
   e.preventDefault();
   const st = document.getElementById("bt_status");
   st.style.display = "block";
-  st.textContent = "⏳ Загружаем историю и считаем сделки... (может занять 30-60 сек для 180 дней)";
+  st.textContent = "⏳ Загружаем историю и считаем сделки... (для длинных периодов до 1-2 минут)";
   try {
     const res = await fetch("/api/backtest", {
       method: "POST",
@@ -563,7 +786,8 @@ document.getElementById("btForm").onsubmit = async (e) => {
         strategy: document.getElementById("b_strategy").value,
         symbol: document.getElementById("b_symbol").value,
         tf: parseInt(document.getElementById("b_tf").value),
-        period: document.getElementById("b_period").value
+        from_date: document.getElementById("b_from").value,
+        to_date: document.getElementById("b_to").value
       })
     });
     if (!res.ok) {
@@ -573,24 +797,26 @@ document.getElementById("btForm").onsubmit = async (e) => {
     }
     const data = await res.json();
     backtestTrades = data.trades;
+    backtestMeta = { symbol: data.symbol, tf: data.tf };
     renderBtResult(data);
-    st.textContent = "✅ Готово! Переключись на вкладку «График», чтобы увидеть сделки.";
+    st.textContent = "✅ Готово! Сделок: " + data.stats.total + ". Нажми «📊 Показать сделки на графике».";
     loadBtHistory();
+    showOnChart();
   } catch (err) {
     st.textContent = "❌ " + err;
   }
 };
 
 function renderBtResult(data) {
-  const card = document.getElementById("btResultCard");
-  card.style.display = "";
+  document.getElementById("btResultCard").style.display = "";
   const s = data.stats;
   document.getElementById("bt_stats").innerHTML =
     "<span>Сделок: <b>" + s.total + "</b></span>" +
     "<span>Winrate: <b>" + s.winrate + "%</b></span>" +
     "<span>Profit Factor: <b>" + (s.pf !== null ? s.pf : "—") + "</b></span>" +
     "<span>ΣR: <b class='" + (s.total_r >= 0 ? "win" : "loss") + "'>" +
-      (s.total_r >= 0 ? "+" : "") + s.total_r + "</b></span>";
+      (s.total_r >= 0 ? "+" : "") + s.total_r + "</b></span>" +
+    "<span>Баров загружено: <b>" + data.candles_loaded + "</b></span>";
   const tb = document.querySelector("#btTradesTable tbody");
   tb.innerHTML = "";
   data.trades.slice(-50).forEach(t => {
@@ -620,7 +846,7 @@ async function loadBtHistory() {
   });
 }
 
-// ===== ЖУРНАЛ РУЧНЫХ СДЕЛОК =====
+// ===== ЖУРНАЛ =====
 function calc(t) {
   const dir = t.direction === "long" ? 1 : -1;
   const riskPts = Math.abs(t.entry - t.stop);
