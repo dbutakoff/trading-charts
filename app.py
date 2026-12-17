@@ -10,7 +10,7 @@ from datetime import datetime, timezone, timedelta
 from flask import Flask, request, jsonify
 
 app = Flask(__name__)
-VERSION = "realtime-v6"
+VERSION = "realtime-v7"
 
 def _load_token():
     t = os.getenv("TOKEN_ALOR", "").strip()
@@ -149,7 +149,8 @@ WS_CANDLES = {s: {tf: {} for tf in TFS} for s in CANDIDATE_SYMBOLS}
 FOCUS = {"symbol": ACTIVE_SYMBOLS[0], "tf": 300}
 WS_INFO = {"connected": False, "messages": 0, "errors": [], "token_type": "none",
            "auth_attempts": [], "sub_errors": [], "last_messages": [],
-           "candles_received": 0, "trades_received": 0, "candles_refresh_ts": 0}
+           "candles_received": 0, "trades_received": 0, "candles_refresh_ts": 0,
+           "candles_raw": "", "candles_raw_count": 0}
 
 def get_jwt():
     attempts = []
@@ -285,46 +286,41 @@ def ws_watchdog():
             try: CURRENT_WS.close()
             except Exception: pass
 
-# ===== короткий WS: ОДНА подписка на свечи фокусного инструмента =====
+# ===== короткий WS-снимок свечей (WebSocketApp + колбэки) =====
 def refresh_candles_once():
     token = WS_INFO.get("jwt") or get_jwt()
     if not token: return
     s = FOCUS["symbol"]; tf = FOCUS["tf"]
-    try:
-        conn = websocket.create_connection(WS_URL, timeout=10)
-    except Exception:
-        return
     g = str(uuid.uuid4())
+    def on_open(ws):
+        ws.send(json.dumps({"opcode": "CandlesGetAndSubscribe", "guid": g, "token": token,
+                            "code": s, "exchange": "MOEX",
+                            "instrumentGroup": BOARD.get(s, "RFUD"), "tf": tf, "format": "Simple"}))
+    def on_msg(ws, m):
+        WS_INFO["candles_raw_count"] += 1
+        WS_INFO["candles_raw"] = m[:200]
+        try: msg = json.loads(m)
+        except Exception: return
+        if msg.get("httpCode") not in (None, 200): return
+        if msg.get("guid") != g: return
+        data = msg.get("data")
+        if data is None: return
+        items = data if isinstance(data, list) else [data]
+        for it in items:
+            if isinstance(it, dict) and "open" in it:
+                ingest_candle(s, tf, it)
+    def on_err(ws, e):
+        WS_INFO["candles_raw"] = "ERR:" + str(e)[:120]
+    w = websocket.WebSocketApp(WS_URL, on_open=on_open, on_message=on_msg, on_error=on_err)
+    timer = threading.Timer(4.0, lambda: w.close())
+    timer.daemon = True
+    timer.start()
     try:
-        conn.send(json.dumps({"opcode": "CandlesGetAndSubscribe", "guid": g, "token": token,
-                              "code": s, "exchange": "MOEX",
-                              "instrumentGroup": BOARD.get(s, "RFUD"), "tf": tf, "format": "Simple"}))
-        conn.settimeout(1)
-        deadline = time.time() + 3
-        while time.time() < deadline:
-            try:
-                raw = conn.recv()
-            except websocket.WebSocketTimeoutException:
-                continue
-            except Exception:
-                break
-            if not raw: continue
-            try: msg = json.loads(raw)
-            except Exception: continue
-            if msg.get("httpCode") not in (None, 200): continue
-            if msg.get("guid") != g: continue
-            data = msg.get("data")
-            if data is None: continue
-            items = data if isinstance(data, list) else [data]
-            for it in items:
-                if isinstance(it, dict) and "open" in it:
-                    ingest_candle(s, tf, it)
-        WS_INFO["candles_refresh_ts"] = int(time.time())
+        w.run_forever()
     except Exception:
         pass
-    finally:
-        try: conn.close()
-        except Exception: pass
+    timer.cancel()
+    WS_INFO["candles_refresh_ts"] = int(time.time())
 
 def candles_refresher():
     while True:
@@ -397,6 +393,9 @@ def delta_debug():
                         "ws_messages_total": WS_INFO["messages"],
                         "trades_received": st.get("last_count", 0),
                         "candles_in_memory": ws_candles_count,
+                        "candles_received": WS_INFO["candles_received"],
+                        "candles_raw_count": WS_INFO["candles_raw_count"],
+                        "candles_raw": WS_INFO["candles_raw"],
                         "candles_refresh_ts": WS_INFO["candles_refresh_ts"],
                         "focus": FOCUS,
                         "sample_trade": st.get("sample"),
