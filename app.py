@@ -11,16 +11,28 @@ from flask import Flask, request, jsonify
 
 app = Flask(__name__)
 
-TOKEN_ALOR = os.getenv("TOKEN_ALOR", "74085c60-d875-405f-a0cd-dd8c8961337a")
+def _load_token():
+    t = os.getenv("TOKEN_ALOR", "").strip()
+    if t:
+        return t
+    try:
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "alor_token.txt"), "r", encoding="utf-8") as f:
+            t = f.read().strip()
+            if t:
+                return t
+    except Exception:
+        pass
+    return ""
+
+TOKEN_ALOR = _load_token()
 BASE_URL = "https://api.alor.ru/md/history"
 WS_URL = "wss://api.alor.ru/ws"
 HEADERS = {"Authorization": f"Bearer {TOKEN_ALOR}"}
 TFS = [60, 300, 3600, 14400, 86400]
 TF_NAMES = {60: "1м", 300: "5м", 3600: "1ч", 14400: "4ч", 86400: "1д"}
-SYMBOLS = ["SBER", "GAZP", "VTBR", "BRF7", "RIZ6", "GDZ6", "MXZ6", "NGZ6"]
-BOARD = {"SBER": "TQBR", "GAZP": "TQBR", "VTBR": "TQBR",
-         "BRF7": "RFUD", "RIZ6": "RFUD", "GDZ6": "RFUD",
-         "MXZ6": "RFUD", "NGZ6": "RFUD"}
+SYMBOLS = ["RIH7", "MXH7", "BRF7", "NGZ7", "GDH7", "SVH7", "SRH7"]
+BOARD = {"RIH7": "RFUD", "MXH7": "RFUD", "BRF7": "RFUD",
+         "NGZ7": "RFUD", "GDH7": "RFUD", "SVH7": "RFUD", "SRH7": "RFUD"}
 MSK = timezone(timedelta(hours=3))
 CHART_DAYS = {60: 2, 300: 10, 3600: 30, 14400: 180, 86400: 365}
 
@@ -119,7 +131,7 @@ def fetch_candles_range(symbol, tf, from_ts, to_ts):
 
 @app.route("/api/candles")
 def api_candles():
-    symbol = request.args.get("symbol", "SBER")
+    symbol = request.args.get("symbol", "RIH7")
     try: tf = int(request.args.get("tf", 300))
     except ValueError: tf = 300
     now = int(time.time())
@@ -205,7 +217,7 @@ def ws_on_open(ws):
             GUID2SYM[guid] = s
             ws.send(json.dumps({"opcode": opc, "guid": guid, "token": token,
                                 "code": s, "exchange": "MOEX",
-                                "instrumentGroup": BOARD.get(s, "TQBR"), "format": "Simple"}))
+                                "instrumentGroup": BOARD.get(s, "RFUD"), "format": "Simple"}))
 
 def ws_on_message(ws, message):
     WS_INFO["messages"] += 1
@@ -261,7 +273,7 @@ threading.Thread(target=ws_watchdog, daemon=True).start()
 
 @app.route("/api/delta")
 def api_delta():
-    symbol = request.args.get("symbol", "SBER")
+    symbol = request.args.get("symbol", "RIH7")
     try: tf = int(request.args.get("tf", 300))
     except ValueError: tf = 300
     with DELTA_LOCK:
@@ -271,7 +283,7 @@ def api_delta():
 
 @app.route("/api/delta_debug")
 def delta_debug():
-    symbol = request.args.get("symbol", "SBER")
+    symbol = request.args.get("symbol", "RIH7")
     try: tf = int(request.args.get("tf", 300))
     except ValueError: tf = 300
     with DELTA_LOCK:
@@ -352,7 +364,7 @@ def date_to_ts(date_str, end_of_day=False):
 @app.route("/api/backtest", methods=["POST"])
 def run_backtest():
     d = request.get_json(force=True)
-    symbol = d.get("symbol", "SBER"); strategy = d.get("strategy", "breakout_volume")
+    symbol = d.get("symbol", "RIH7"); strategy = d.get("strategy", "breakout_volume")
     tf = int(d.get("tf", 300)); from_date = d.get("from_date"); to_date = d.get("to_date")
     p = dict(DEFAULT_PARAMS); p.update(d.get("params", {}))
     if strategy not in STRATEGY_FN: return jsonify({"error": "unknown strategy"}), 400
@@ -401,8 +413,8 @@ APP_HTML = r"""<!DOCTYPE html>
   :root{
     --bg:#ffffff; --panel:#ffffff; --line:#c9c9c9; --grid:#ececec; --ink:#000000; --muted:#5a5a5a;
     --chrome:#0b0b0d; --chrome2:#17171a; --chrome-line:#2c2c31; --chrome-ink:#f2f2f2;
-    --up:#1e9e3e; --dn:#e02020; --accent:#1e9e3e; --info:#1f77b4; --warn:#c8860d;
-    --up-soft:#e5f6e9; --dn-soft:#fdeaea;
+    --up:#1e9e3e; --dn:#e02020; --accent:#2f9e44; --accent-hi:#37b451; --info:#1f77b4; --warn:#c8860d;
+    --up-soft:#e5f6e9; --dn-soft:#fdeaea; --accent-soft:#e7f6ec;
   }
   *{box-sizing:border-box}
   html,body{height:100%}
@@ -413,7 +425,7 @@ APP_HTML = r"""<!DOCTYPE html>
   ::-webkit-scrollbar-thumb:hover{background:var(--accent)}
   nav{position:sticky;top:0;z-index:50;display:flex;gap:6px;align-items:center;padding:6px 10px;background:var(--chrome);border-bottom:1px solid #000}
   nav .brand{color:#fff;font-weight:700;letter-spacing:.5px;margin-right:10px;font-size:13px}
-  nav .brand em{color:var(--accent);font-style:normal}
+  nav .brand em{color:var(--accent-hi);font-style:normal}
   nav button{background:var(--chrome2);color:var(--chrome-ink);border:1px solid var(--chrome-line);border-radius:4px;padding:6px 14px;font-size:13px;cursor:pointer;transition:background .15s}
   nav button:hover{background:#232329}
   nav button.active{background:var(--accent);border-color:var(--accent);color:#fff;font-weight:600}
@@ -439,7 +451,7 @@ APP_HTML = r"""<!DOCTYPE html>
   form.row small{color:var(--muted)}
   form.row select,form.row input,form.row button{background:#fff;color:#000;border:1px solid var(--line)}
   button.run{background:var(--accent);border-color:var(--accent);color:#fff;font-weight:600;padding:7px 16px;cursor:pointer}
-  button.run:hover{filter:brightness(1.1)}
+  button.run:hover{background:var(--accent-hi)}
   button.ghost{background:#fff;color:#000;border:1px solid var(--line);cursor:pointer}
   button.ghost:hover{border-color:var(--accent);color:var(--accent)}
   table{width:100%;border-collapse:collapse;font-size:12px;font-variant-numeric:tabular-nums}
@@ -532,6 +544,7 @@ APP_HTML = r"""<!DOCTYPE html>
       <span><i class="sw" style="background:var(--up)"></i>лонг / прибыль</span>
       <span><i class="sw" style="background:var(--dn)"></i>шорт / убыток</span>
       <span><i class="sw" style="background:#000"></i>объем</span>
+      <span><i class="sw" style="background:var(--accent)"></i>акцент / онлайн</span>
     </div>
     <small id="bt_status" style="display:block;margin-top:8px;color:var(--muted)"></small>
   </div>
@@ -573,15 +586,14 @@ APP_HTML = r"""<!DOCTYPE html>
 </div>
 
 <script>
-const SYMBOLS=["SBER","GAZP","VTBR","BRF7","RIZ6","GDZ6","MXZ6","NGZ6"];
+const SYMBOLS=["RIH7","MXH7","BRF7","NGZ7","GDH7","SVH7","SRH7"];
 const TF_NAMES={60:"1м",300:"5м",3600:"1ч",14400:"4ч",86400:"1д"};
-const UP="#1e9e3e", DN="#e02020", INK="#000000";
-let curSymbol="SBER", curTf=300, curType="ohlc", curTab="chart";
+const UP="#1e9e3e", DN="#e02020", INK="#000000", ACCENT="#2f9e44";
+let curSymbol="RIH7", curTf=300, curType="ohlc", curTab="chart";
 let backtestTrades=[], backtestMeta=null;
 let chartData=[], chartLabels=[], chartDelta=[];
 let online={running:false, timer:null, position:null, marks:[]};
 let rangeLock=false, handlersAttached=false;
-window._baseShapes=[];
 
 const sel=document.getElementById("symbol"), bsel=document.getElementById("b_symbol");
 SYMBOLS.forEach(s=>{sel.appendChild(new Option(s,s)); bsel.appendChild(new Option(s,s));});
@@ -617,8 +629,42 @@ function fmtTs(ts,tf){const d=new Date(ts*1000),p=n=>n<10?"0"+n:n;
  if(tf===86400)return dd+"."+mm+"."+yy;
  if(tf===14400||tf===3600)return dd+"."+mm+" "+hh+":00";
  return dd+"."+mm+" "+hh+":"+mi;}
+function shortLabel(ts,tf){const d=new Date(ts*1000),p=n=>n<10?"0"+n:n;
+ const dd=p(d.getDate()),mm=p(d.getMonth()+1),yy=String(d.getFullYear()).slice(2);
+ const hh=p(d.getHours()),mi=p(d.getMinutes());
+ if(tf===86400)return dd+"."+mm+"."+yy;
+ if(tf===14400||tf===3600)return dd+"."+mm+" "+hh+":00";
+ return hh+":"+mi;}
 function fmtNum(v){if(v===null||v===undefined||isNaN(v))return "—";
  return Math.abs(v)>=1000? v.toLocaleString("ru-RU",{maximumFractionDigits:0}) : (+v).toFixed(Math.abs(v)<10?3:2);}
+
+function buildTicks(i0,i1,width){
+ const maxT=Math.max(4,Math.floor(width/85));
+ const cand=[]; let prevDate=null;
+ function p2(n){return n<10?"0"+n:n;}
+ for(let i=i0;i<=i1;i++){
+  const ts=chartData[i].time; const d=new Date(ts*1000);
+  const key=d.getFullYear()+"-"+d.getMonth()+"-"+d.getDate();
+  const newDay=key!==prevDate; prevDate=key;
+  const hh=d.getHours(), mi=d.getMinutes();
+  if(curTf===86400){
+    if(newDay&&d.getDate()===1)cand.push({i,t:(d.getMonth()+1)+"."+String(d.getFullYear()).slice(2)});
+  }else if(curTf===3600||curTf===14400){
+    if(newDay)cand.push({i,t:p2(d.getDate())+"."+p2(d.getMonth()+1)});
+    else if(hh%6===0)cand.push({i,t:p2(hh)+":00"});
+  }else{
+    if(newDay)cand.push({i,t:p2(d.getDate())+"."+p2(d.getMonth()+1)});
+    else if(mi===0)cand.push({i,t:p2(hh)+":00"});
+  }
+ }
+ if(cand.length<3){
+  cand.length=0;
+  const step=Math.max(1,Math.ceil((i1-i0+1)/6));
+  for(let i=i0;i<=i1;i+=step)cand.push({i,t:shortLabel(chartData[i].time,curTf)});
+ }
+ let out=cand;
+ if(out.length>maxT){const stride=Math.ceil(out.length/maxT);out=out.filter((_,k)=>k%stride===0);}
+ return{vals:out.map(c=>c.i),texts:out.map(c=>c.t)};}
 
 function readParams(){return{mult:+document.getElementById("p_mult").value,lookback:+document.getElementById("p_lookback").value,
  rr:+document.getElementById("p_rr").value,stop_mode:document.getElementById("p_stopmode").value,
@@ -627,8 +673,7 @@ function readParams(){return{mult:+document.getElementById("p_mult").value,lookb
  delta_confirm:document.getElementById("p_delta").checked};}
 
 function visibleRange(){
- const gd=document.getElementById("chart");
- const fl=gd&&gd._fullLayout;
+ const gd=document.getElementById("chart"); const fl=gd&&gd._fullLayout;
  if(fl&&fl.xaxis&&Array.isArray(fl.xaxis.range))return fl.xaxis.range;
  return null;}
 function idxFromRange(range,n){
@@ -645,26 +690,20 @@ function yRanges(i0,i1){
  if(!isFinite(pmin)){pmin=0;pmax=1;}
  const pad=(pmax-pmin)*0.06||1;
  return{price:[pmin-pad,pmax+pad],vol:[0,(vmax||1)*1.15],delta:[-(dmax||1)*1.15,(dmax||1)*1.15]};}
-function computeTicks(i0,i1){
- const n=i1-i0+1;const step=Math.max(1,Math.round(n/8));
- const vals=[],texts=[];
- for(let i=i0;i<=i1;i+=step){vals.push(i);texts.push(chartLabels[i]);}
- return{vals,texts};}
-function gridShapes(vals){
- return vals.map(i=>({type:"line",xref:"x",x0:i,x1:i,yref:"paper",y0:0,y1:1,line:{color:"#ececec",width:1}}));}
+function plotWidth(){const gd=document.getElementById("chart");const fl=gd&&gd._fullLayout;
+ if(fl)return fl.width-fl.margin.l-fl.margin.r;
+ return (gd.clientWidth||1200)-90;}
 
 function onRelayout(){
  if(rangeLock)return;
- const gd=document.getElementById("chart");
- const fl=gd._fullLayout; if(!fl||!fl.xaxis)return;
+ const gd=document.getElementById("chart"); const fl=gd._fullLayout; if(!fl||!fl.xaxis)return;
  const range=Array.isArray(fl.xaxis.range)?fl.xaxis.range:null;
  const [i0,i1]=idxFromRange(range,chartData.length);
  const yr=yRanges(i0,i1);
- const tk=computeTicks(i0,i1);
+ const tk=buildTicks(i0,i1,plotWidth());
  rangeLock=true;
  Plotly.relayout(gd,{"yaxis.range":yr.price,"yaxis2.range":yr.vol,"yaxis3.range":yr.delta,
-   "xaxis.tickvals":tk.vals,"xaxis.ticktext":tk.texts,
-   shapes:window._baseShapes.concat(gridShapes(tk.vals))});
+   "xaxis.tickvals":tk.vals,"xaxis.ticktext":tk.texts});
  setTimeout(()=>{rangeLock=false;},60);}
 
 async function loadChart(){
@@ -679,10 +718,12 @@ async function loadChart(){
   const dmap={}; dl.forEach(d=>dmap[d.time]=d.delta);
   chartDelta=data.map(c=>dmap[c.time]!==undefined?dmap[c.time]:null);
   const closes=data.map(c=>c.close);
-  const keepRange=visibleRange();
+  let keepRange=visibleRange();
+  if(keepRange){keepRange=[Math.max(0,Math.min(data.length-1,keepRange[0])),Math.max(0,Math.min(data.length-1,keepRange[1]))];
+    if(keepRange[1]<=keepRange[0])keepRange=null;}
   const [i0,i1]=idxFromRange(keepRange,data.length);
   const yr=yRanges(i0,i1);
-  const tk=computeTicks(i0,i1);
+  const tk=buildTicks(i0,i1,plotWidth());
 
   const traces=[];
   traces.push({x:chartLabels,open:data.map(c=>c.open),high:data.map(c=>c.high),low:data.map(c=>c.low),close:closes,
@@ -691,9 +732,9 @@ async function loadChart(){
   traces.push({x:chartLabels,y:data.map(c=>c.volume),type:"bar",marker:{color:"#111"},xaxis:"x",yaxis:"y2",name:"Volume",hoverinfo:"skip"});
   traces.push({x:chartLabels,y:chartDelta,type:"bar",marker:{color:chartDelta.map(v=>v===null?"#ddd":(v>=0?UP:DN))},xaxis:"x",yaxis:"y3",name:"Delta",hoverinfo:"skip"});
 
-  const baseShapes=[],annotations=[];
-  [0.40,0.21].forEach(y=>baseShapes.push({type:"line",xref:"paper",x0:0,x1:1,yref:"paper",y0:y,y1:y,line:{color:INK,width:1}}));
-  baseShapes.push({type:"line",xref:"paper",x0:0,x1:1,yref:"y3",y0:0,y1:0,line:{color:DN,width:1,dash:"dash"}});
+  const shapes=[],annotations=[];
+  [0.40,0.21].forEach(y=>shapes.push({type:"line",xref:"paper",x0:0,x1:1,yref:"paper",y0:y,y1:y,line:{color:INK,width:1}}));
+  shapes.push({type:"line",xref:"paper",x0:0,x1:1,yref:"y3",y0:0,y1:0,line:{color:DN,width:1,dash:"dash"}});
   annotations.push({xref:"paper",yref:"paper",x:0.004,y:0.372,xanchor:"left",yanchor:"top",text:"Total Volume_1",showarrow:false,font:{size:11,color:INK}});
   annotations.push({xref:"paper",yref:"paper",x:0.004,y:0.172,xanchor:"left",yanchor:"top",text:"Total Delta_1",showarrow:false,font:{size:11,color:INK}});
   const last=data[data.length-1];
@@ -727,28 +768,27 @@ async function loadChart(){
   if(online.marks.length)addMarks(online.marks,true);
   if(online.position){
     const p=online.position;
-    baseShapes.push({type:"line",xref:"paper",x0:0,x1:1,yref:"y",y0:p.stop,y1:p.stop,line:{color:DN,width:1.4,dash:"dash"}});
-    baseShapes.push({type:"line",xref:"paper",x0:0,x1:1,yref:"y",y0:p.target,y1:p.target,line:{color:UP,width:1.4,dash:"dash"}});
+    shapes.push({type:"line",xref:"paper",x0:0,x1:1,yref:"y",y0:p.stop,y1:p.stop,line:{color:DN,width:1.4,dash:"dash"}});
+    shapes.push({type:"line",xref:"paper",x0:0,x1:1,yref:"y",y0:p.target,y1:p.target,line:{color:UP,width:1.4,dash:"dash"}});
     annotations.push({xref:"paper",x:0.004,yref:"y",y:p.stop,xanchor:"left",text:"STOP "+fmtNum(p.stop),showarrow:false,font:{size:10,color:DN},bgcolor:"#fff",borderpad:2});
     annotations.push({xref:"paper",x:0.004,yref:"y",y:p.target,xanchor:"left",text:"TARGET "+fmtNum(p.target),showarrow:false,font:{size:10,color:UP},bgcolor:"#fff",borderpad:2});
   }
-  window._baseShapes=baseShapes;
 
   const layout={
     paper_bgcolor:"#fff",plot_bgcolor:"#fff",font:{color:INK,family:"Segoe UI, Arial"},
-    margin:{l:8,r:78,t:26,b:28},bargap:0.15,
+    margin:{l:8,r:78,t:26,b:30},bargap:0.15,
     showlegend:false,hovermode:"closest",dragmode:"pan",
-    xaxis:{type:"category",anchor:"y3",tickangle:0,tickmode:"array",tickvals:tk.vals,ticktext:tk.texts,
-      ticks:"",showticklabels:true,showgrid:false,tickfont:{size:10,color:INK},
-      rangeslider:{visible:false},showspikes:false,linecolor:INK,tickcolor:INK,
+    xaxis:{type:"category",anchor:"y3",tickangle:0,gridcolor:"#ececec",tickfont:{size:10,color:INK},
+      rangeslider:{visible:false},showspikes:false,linecolor:INK,ticks:"outside",tickcolor:INK,
+      tickmode:"array",tickvals:tk.vals,ticktext:tk.texts,
       range:keepRange||undefined},
-    yaxis:{domain:[0.42,1],anchor:"x",side:"right",gridcolor:"#ececec",showgrid:true,tickfont:{size:11,color:INK},
+    yaxis:{domain:[0.42,1],anchor:"x",side:"right",gridcolor:"#ececec",tickfont:{size:11,color:INK},
       zeroline:false,showspikes:false,linecolor:INK,ticks:"outside",tickcolor:INK,range:yr.price},
-    yaxis2:{domain:[0.24,0.38],anchor:"x",side:"right",showgrid:false,tickfont:{size:9,color:INK},
+    yaxis2:{domain:[0.24,0.38],anchor:"x",side:"right",gridcolor:"#ececec",tickfont:{size:9,color:INK},
       zeroline:false,showspikes:false,linecolor:INK,ticks:"outside",tickcolor:INK,range:yr.vol},
-    yaxis3:{domain:[0,0.18],anchor:"x",side:"right",showgrid:false,tickfont:{size:9,color:INK},
+    yaxis3:{domain:[0,0.18],anchor:"x",side:"right",gridcolor:"#ececec",tickfont:{size:9,color:INK},
       zeroline:false,showspikes:false,linecolor:INK,ticks:"outside",tickcolor:INK,range:yr.delta},
-    shapes:baseShapes.concat(gridShapes(tk.vals)),annotations:annotations};
+    shapes:shapes,annotations:annotations};
 
   const gd=document.getElementById("chart");
   await Plotly.react(gd,traces,layout,{responsive:true,displayModeBar:false,scrollZoom:true,doubleClick:"reset"});
@@ -763,7 +803,6 @@ async function loadChart(){
  }catch(e){info.textContent="Ошибка: "+e;}
 }
 
-// ===== crosshair =====
 const chV=document.getElementById("chV"),chH=document.getElementById("chH"),
  chPrice=document.getElementById("chPrice"),chTime=document.getElementById("chTime");
 function hideCross(){chV.setAttribute("visibility","hidden");chH.setAttribute("visibility","hidden");
@@ -789,7 +828,6 @@ document.getElementById("chart").addEventListener("mousemove",e=>{
 });
 document.getElementById("chart").addEventListener("mouseleave",hideCross);
 
-// ===== online mode =====
 function evalSignal(data,dmap,p){
  const n=data.length;if(n<p.lookback+3)return null;
  const i=n-2;const c=data[i];
@@ -858,7 +896,6 @@ document.getElementById("onlineStop").onclick=()=>{
  document.getElementById("onlinePill").className="pill off";document.getElementById("onlinePill").textContent="остановлен";
  document.getElementById("onlineStatus").textContent="Агент остановлен."+ (online.position?" Позиция остается открытой на графике.":"");};
 
-// ===== backtest =====
 document.getElementById("btForm").onsubmit=async e=>{
  e.preventDefault();const st=document.getElementById("bt_status");st.style.display="block";
  st.textContent="⏳ Загружаем историю и считаем сделки…";
@@ -888,7 +925,6 @@ async function loadBtHistory(){
  const tb=document.querySelector("#btHistory tbody");tb.innerHTML="";
  rows.forEach(r=>{tb.innerHTML+="<tr><td>"+r.started+"</td><td>"+r.strategy+"</td><td>"+r.symbol+"</td><td>"+TF_NAMES[r.tf]+"</td><td>"+r.period+"</td><td>"+r.total_trades+"</td><td>"+(r.winrate||0).toFixed(0)+"%</td><td>"+(r.pf?r.pf.toFixed(2):"—")+"</td><td class='"+(r.total_pnl>=0?"win":"loss")+"'>"+(r.total_pnl>=0?"+":"")+r.total_pnl.toFixed(1)+"R</td></tr>";});}
 
-// ===== journal =====
 function calc(t){const dir=t.direction==="long"?1:-1;const riskPts=Math.abs(t.entry-t.stop);const rewardPts=Math.abs(t.target-t.entry);
  const rr=riskPts>0?rewardPts/riskPts:0;const riskRub=riskPts*t.lots*t.point_value;let pnl=null,rM=null;
  if(t.status==="closed"&&t.exit_price!=null){pnl=(t.exit_price-t.entry)*dir*t.lots*t.point_value;rM=riskPts>0?(t.exit_price-t.entry)*dir/riskPts:0;}
@@ -911,7 +947,6 @@ async function closeTrade(id){const exit=prompt("Цена выхода:");if(exi
  await fetch("/api/trades/"+id+"/close",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({exit_price:+exit})});loadTrades();}
 async function delTrade(id){if(!confirm("Удалить сделку?"))return;await fetch("/api/trades/"+id,{method:"DELETE"});loadTrades();}
 
-// ===== ws status =====
 async function pollWs(){try{const r=await fetch("/api/delta_debug?symbol="+curSymbol);const j=await r.json();
  const el=document.getElementById("wsStatus");
  el.textContent="WS: "+(j.ws_connected?"connected":"off")+" | сделок "+j.trades_received;
