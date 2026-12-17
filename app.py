@@ -10,18 +10,16 @@ from datetime import datetime, timezone, timedelta
 from flask import Flask, request, jsonify
 
 app = Flask(__name__)
+VERSION = "realtime-v6"
 
 def _load_token():
     t = os.getenv("TOKEN_ALOR", "").strip()
-    if t:
-        return t
+    if t: return t
     try:
         with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "alor_token.txt"), "r", encoding="utf-8") as f:
             t = f.read().strip()
-            if t:
-                return t
-    except Exception:
-        pass
+            if t: return t
+    except Exception: pass
     return ""
 
 TOKEN_ALOR = _load_token()
@@ -30,9 +28,8 @@ WS_URL = "wss://api.alor.ru/ws"
 HEADERS = {"Authorization": f"Bearer {TOKEN_ALOR}"}
 TFS = [60, 300, 3600, 14400, 86400]
 TF_NAMES = {60: "1м", 300: "5м", 3600: "1ч", 14400: "4ч", 86400: "1д"}
-SYMBOLS = ["RIH7", "MXH7", "BRF7", "NGZ7", "GDH7", "SVH7", "SRH7"]
-BOARD = {"RIH7": "RFUD", "MXH7": "RFUD", "BRF7": "RFUD",
-         "NGZ7": "RFUD", "GDH7": "RFUD", "SVH7": "RFUD", "SRH7": "RFUD"}
+CANDIDATE_SYMBOLS = ["RIH7", "MXH7", "BRF7", "NGZ6", "GDH7", "SVH7", "SRH7"]
+BOARD = {s: "RFUD" for s in CANDIDATE_SYMBOLS}
 MSK = timezone(timedelta(hours=3))
 CHART_DAYS = {60: 2, 300: 10, 3600: 30, 14400: 180, 86400: 365}
 
@@ -129,17 +126,30 @@ def fetch_candles_range(symbol, tf, from_ts, to_ts):
         time.sleep(0.1)
     return dedupe_sort(chunks)
 
-@app.route("/api/candles")
-def api_candles():
-    symbol = request.args.get("symbol", "RIH7")
-    try: tf = int(request.args.get("tf", 300))
-    except ValueError: tf = 300
+def validate_symbols():
+    active = []
     now = int(time.time())
-    days = CHART_DAYS.get(tf, 30)
-    return jsonify(fetch_candles_range(symbol, tf, now - days * 86400, now))
+    for s in CANDIDATE_SYMBOLS:
+        try:
+            h = fetch_candles_range(s, 300, now - 3 * 86400, now)
+            if h: active.append(s)
+            else: print("SKIP invalid symbol:", s)
+        except Exception:
+            print("SKIP invalid symbol:", s)
+    return active or ["RIH7"]
 
+ACTIVE_SYMBOLS = validate_symbols()
+print("=== TERMINAL", VERSION, "| ACTIVE:", ACTIVE_SYMBOLS, "===")
+
+DELTA_LOCK = threading.Lock()
+DELTA_STATE = {}
+GUID_META = {}
+CURRENT_WS = None
+WS_CANDLES = {s: {tf: {} for tf in TFS} for s in CANDIDATE_SYMBOLS}
+FOCUS = {"symbol": ACTIVE_SYMBOLS[0], "tf": 300}
 WS_INFO = {"connected": False, "messages": 0, "errors": [], "token_type": "none",
-           "auth_attempts": [], "sub_errors": [], "last_messages": []}
+           "auth_attempts": [], "sub_errors": [], "last_messages": [],
+           "candles_received": 0, "trades_received": 0, "candles_refresh_ts": 0}
 
 def get_jwt():
     attempts = []
@@ -163,12 +173,6 @@ def get_jwt():
     WS_INFO["auth_attempts"] = attempts
     return None
 
-DELTA_LOCK = threading.Lock()
-DELTA_STATE = {}
-GUID2SYM = {}
-CURRENT_WS = None
-TAPE_OPCODES = ("AllTradesGetAndSubscribe",)
-
 def new_state():
     return {"seen": set(), "last_count": 0, "sample": None, "buckets": {tf: {} for tf in TFS}}
 
@@ -181,8 +185,7 @@ def norm_trade(tr):
     if ts is None or isinstance(ts, str): return None
     try:
         ts = int(ts); qty = float(tr.get("qty") or tr.get("volume") or tr.get("q") or 0)
-    except (ValueError, TypeError):
-        return None
+    except (ValueError, TypeError): return None
     if ts > 10 ** 12: ts //= 1000
     return sign, ts, qty
 
@@ -195,6 +198,7 @@ def ingest_trade(symbol, tr):
         st = DELTA_STATE.setdefault(symbol, new_state())
         if key in st["seen"]: return
         st["seen"].add(key); st["last_count"] += 1; st["sample"] = tr
+        WS_INFO["trades_received"] += 1
         for tf in TFS:
             b = ts // tf * tf
             st["buckets"][tf][b] = st["buckets"][tf].get(b, 0) + sign * qty
@@ -205,19 +209,34 @@ def ingest_trade(symbol, tr):
                 cutoff = sorted(bk.keys())[-3000]
                 st["buckets"][tf] = {k: v for k, v in bk.items() if k >= cutoff}
 
+def ingest_candle(symbol, tf, bar):
+    try:
+        t = int(bar["time"])
+        o = float(bar["open"]); h = float(bar["high"])
+        l = float(bar["low"]);  c = float(bar["close"])
+        v = float(bar.get("volume", 0))
+    except (KeyError, ValueError, TypeError):
+        return
+    with DELTA_LOCK:
+        if symbol not in WS_CANDLES: return
+        WS_CANDLES[symbol][tf][t] = {"time": t, "open": o, "high": h, "low": l, "close": c, "volume": v}
+        WS_INFO["candles_received"] += 1
+        if len(WS_CANDLES[symbol][tf]) > 6000:
+            cutoff = sorted(WS_CANDLES[symbol][tf].keys())[-4000]
+            WS_CANDLES[symbol][tf] = {k: v for k, v in WS_CANDLES[symbol][tf].items() if k >= cutoff}
+
+# ===== постоянный WS: лента сделок (дельта) =====
 def ws_on_open(ws):
     global CURRENT_WS
     CURRENT_WS = ws
     WS_INFO["connected"] = True
-    GUID2SYM.clear()
+    GUID_META.clear()
     token = WS_INFO.get("jwt") or TOKEN_ALOR
-    for s in SYMBOLS:
-        for opc in TAPE_OPCODES:
-            guid = str(uuid.uuid4())
-            GUID2SYM[guid] = s
-            ws.send(json.dumps({"opcode": opc, "guid": guid, "token": token,
-                                "code": s, "exchange": "MOEX",
-                                "instrumentGroup": BOARD.get(s, "RFUD"), "format": "Simple"}))
+    for s in ACTIVE_SYMBOLS:
+        g = str(uuid.uuid4()); GUID_META[g] = {"symbol": s, "tf": None}
+        ws.send(json.dumps({"opcode": "AllTradesGetAndSubscribe", "guid": g, "token": token,
+                            "code": s, "exchange": "MOEX",
+                            "instrumentGroup": BOARD.get(s, "RFUD"), "format": "Simple"}))
 
 def ws_on_message(ws, message):
     WS_INFO["messages"] += 1
@@ -228,12 +247,12 @@ def ws_on_message(ws, message):
     if code is not None and code != 200:
         WS_INFO["sub_errors"] = (WS_INFO["sub_errors"] + [message[:200]])[-5:]
         return
-    symbol = GUID2SYM.get(msg.get("guid"))
+    meta = GUID_META.get(msg.get("guid"))
     data = msg.get("data")
-    if not symbol or data is None: return
+    if not meta or data is None: return
     items = data if isinstance(data, list) else [data]
-    for tr in items:
-        if isinstance(tr, dict): ingest_trade(symbol, tr)
+    for it in items:
+        if isinstance(it, dict): ingest_trade(meta["symbol"], it)
 
 def ws_on_error(ws, error):
     WS_INFO["connected"] = False
@@ -252,7 +271,7 @@ def ws_run():
         try:
             w = websocket.WebSocketApp(WS_URL, on_open=ws_on_open, on_message=ws_on_message,
                                        on_error=ws_on_error, on_close=ws_on_close)
-            w.run_forever()
+            w.run_forever(ping_interval=30, ping_timeout=15)
         except Exception as e:
             WS_INFO["errors"] = (WS_INFO["errors"] + [str(e)[:80]])[-5:]
         time.sleep(5)
@@ -266,14 +285,96 @@ def ws_watchdog():
             try: CURRENT_WS.close()
             except Exception: pass
 
+# ===== короткий WS: ОДНА подписка на свечи фокусного инструмента =====
+def refresh_candles_once():
+    token = WS_INFO.get("jwt") or get_jwt()
+    if not token: return
+    s = FOCUS["symbol"]; tf = FOCUS["tf"]
+    try:
+        conn = websocket.create_connection(WS_URL, timeout=10)
+    except Exception:
+        return
+    g = str(uuid.uuid4())
+    try:
+        conn.send(json.dumps({"opcode": "CandlesGetAndSubscribe", "guid": g, "token": token,
+                              "code": s, "exchange": "MOEX",
+                              "instrumentGroup": BOARD.get(s, "RFUD"), "tf": tf, "format": "Simple"}))
+        conn.settimeout(1)
+        deadline = time.time() + 3
+        while time.time() < deadline:
+            try:
+                raw = conn.recv()
+            except websocket.WebSocketTimeoutException:
+                continue
+            except Exception:
+                break
+            if not raw: continue
+            try: msg = json.loads(raw)
+            except Exception: continue
+            if msg.get("httpCode") not in (None, 200): continue
+            if msg.get("guid") != g: continue
+            data = msg.get("data")
+            if data is None: continue
+            items = data if isinstance(data, list) else [data]
+            for it in items:
+                if isinstance(it, dict) and "open" in it:
+                    ingest_candle(s, tf, it)
+        WS_INFO["candles_refresh_ts"] = int(time.time())
+    except Exception:
+        pass
+    finally:
+        try: conn.close()
+        except Exception: pass
+
+def candles_refresher():
+    while True:
+        refresh_candles_once()
+        time.sleep(5)
+
 with DELTA_LOCK:
-    for s in SYMBOLS: DELTA_STATE.setdefault(s, new_state())
+    for s in ACTIVE_SYMBOLS: DELTA_STATE.setdefault(s, new_state())
 threading.Thread(target=ws_run, daemon=True).start()
 threading.Thread(target=ws_watchdog, daemon=True).start()
+threading.Thread(target=candles_refresher, daemon=True).start()
+
+@app.route("/api/version")
+def api_version():
+    return jsonify({"version": VERSION, "active": ACTIVE_SYMBOLS, "focus": FOCUS})
+
+@app.route("/api/meta")
+def api_meta():
+    return jsonify({"symbols": ACTIVE_SYMBOLS, "tf_names": TF_NAMES})
+
+@app.route("/api/focus", methods=["POST"])
+def api_focus():
+    d = request.get_json(force=True)
+    s = d.get("symbol"); tf = d.get("tf")
+    if s in ACTIVE_SYMBOLS: FOCUS["symbol"] = s
+    try:
+        tf = int(tf)
+        if tf in TFS: FOCUS["tf"] = tf
+    except (TypeError, ValueError):
+        pass
+    return jsonify({"ok": True, "focus": FOCUS})
+
+@app.route("/api/candles")
+def api_candles():
+    symbol = request.args.get("symbol", ACTIVE_SYMBOLS[0])
+    try: tf = int(request.args.get("tf", 300))
+    except ValueError: tf = 300
+    now = int(time.time())
+    with DELTA_LOCK:
+        ws_map = WS_CANDLES.get(symbol, {}).get(tf, {})
+        if ws_map:
+            last_t = max(ws_map.keys())
+            if now - last_t < 3600:
+                return jsonify(sorted(ws_map.values(), key=lambda c: c["time"]))
+    days = CHART_DAYS.get(tf, 30)
+    return jsonify(fetch_candles_range(symbol, tf, now - days * 86400, now))
 
 @app.route("/api/delta")
 def api_delta():
-    symbol = request.args.get("symbol", "RIH7")
+    symbol = request.args.get("symbol", ACTIVE_SYMBOLS[0])
     try: tf = int(request.args.get("tf", 300))
     except ValueError: tf = 300
     with DELTA_LOCK:
@@ -283,17 +384,23 @@ def api_delta():
 
 @app.route("/api/delta_debug")
 def delta_debug():
-    symbol = request.args.get("symbol", "RIH7")
+    symbol = request.args.get("symbol", ACTIVE_SYMBOLS[0])
     try: tf = int(request.args.get("tf", 300))
     except ValueError: tf = 300
     with DELTA_LOCK:
         st = DELTA_STATE.get(symbol, {})
         buckets = st.get("buckets", {}).get(tf, {})
+        ws_candles_count = len(WS_CANDLES.get(symbol, {}).get(tf, {}))
         return jsonify({"symbol": symbol, "tf": tf, "ws_connected": WS_INFO["connected"],
                         "token_type": WS_INFO["token_type"], "auth_attempts": WS_INFO["auth_attempts"],
                         "sub_errors": WS_INFO["sub_errors"], "ws_errors": WS_INFO["errors"],
-                        "ws_messages_total": WS_INFO["messages"], "trades_received": st.get("last_count", 0),
-                        "sample_trade": st.get("sample"), "delta_buckets_count": len(buckets),
+                        "ws_messages_total": WS_INFO["messages"],
+                        "trades_received": st.get("last_count", 0),
+                        "candles_in_memory": ws_candles_count,
+                        "candles_refresh_ts": WS_INFO["candles_refresh_ts"],
+                        "focus": FOCUS,
+                        "sample_trade": st.get("sample"),
+                        "delta_buckets_count": len(buckets),
                         "last_3_delta_buckets": sorted(buckets.items())[-3:]})
 
 DEFAULT_PARAMS = {"mult": 2.0, "lookback": 20, "rr": 2.0, "stop_mode": "extreme",
@@ -364,7 +471,7 @@ def date_to_ts(date_str, end_of_day=False):
 @app.route("/api/backtest", methods=["POST"])
 def run_backtest():
     d = request.get_json(force=True)
-    symbol = d.get("symbol", "RIH7"); strategy = d.get("strategy", "breakout_volume")
+    symbol = d.get("symbol", ACTIVE_SYMBOLS[0]); strategy = d.get("strategy", "breakout_volume")
     tf = int(d.get("tf", 300)); from_date = d.get("from_date"); to_date = d.get("to_date")
     p = dict(DEFAULT_PARAMS); p.update(d.get("params", {}))
     if strategy not in STRATEGY_FN: return jsonify({"error": "unknown strategy"}), 400
@@ -586,7 +693,7 @@ APP_HTML = r"""<!DOCTYPE html>
 </div>
 
 <script>
-const SYMBOLS=["RIH7","MXH7","BRF7","NGZ7","GDH7","SVH7","SRH7"];
+let SYMBOLS=[];
 const TF_NAMES={60:"1м",300:"5м",3600:"1ч",14400:"4ч",86400:"1д"};
 const UP="#1e9e3e", DN="#e02020", INK="#000000", ACCENT="#2f9e44";
 let curSymbol="RIH7", curTf=300, curType="ohlc", curTab="chart";
@@ -596,11 +703,13 @@ let online={running:false, timer:null, position:null, marks:[]};
 let rangeLock=false, handlersAttached=false;
 
 const sel=document.getElementById("symbol"), bsel=document.getElementById("b_symbol");
-SYMBOLS.forEach(s=>{sel.appendChild(new Option(s,s)); bsel.appendChild(new Option(s,s));});
 sel.onchange=()=>{curSymbol=sel.value; loadChart();};
 (function(){const n=new Date(),p=new Date(n.getTime()-180*86400000);
  document.getElementById("b_to").value=n.toISOString().slice(0,10);
  document.getElementById("b_from").value=p.toISOString().slice(0,10);})();
+
+function setFocus(){fetch("/api/focus",{method:"POST",headers:{"Content-Type":"application/json"},
+  body:JSON.stringify({symbol:curSymbol,tf:curTf})}).catch(()=>{});}
 
 function setTf(tf){document.querySelectorAll("#tfs button").forEach(x=>x.classList.toggle("on",+x.dataset.tf===tf));}
 document.querySelectorAll("#tfs button").forEach(b=>b.onclick=()=>{setTf(+b.dataset.tf);curTf=+b.dataset.tf;loadChart();});
@@ -707,6 +816,7 @@ function onRelayout(){
  setTimeout(()=>{rangeLock=false;},60);}
 
 async function loadChart(){
+ setFocus();
  const info=document.getElementById("info"); info.textContent="Загрузка…";
  try{
   const [rc,rd]=await Promise.all([fetch("/api/candles?symbol="+curSymbol+"&tf="+curTf),fetch("/api/delta?symbol="+curSymbol+"&tf="+curTf)]);
@@ -949,12 +1059,18 @@ async function delTrade(id){if(!confirm("Удалить сделку?"))return;a
 
 async function pollWs(){try{const r=await fetch("/api/delta_debug?symbol="+curSymbol);const j=await r.json();
  const el=document.getElementById("wsStatus");
- el.textContent="WS: "+(j.ws_connected?"connected":"off")+" | сделок "+j.trades_received;
+ el.textContent="WS: "+(j.ws_connected?"ok":"off")+" | сделок "+j.trades_received+" | свечей "+j.candles_in_memory;
  el.classList.toggle("bad",!j.ws_connected);}catch(e){}}
-setInterval(pollWs,30000);pollWs();
 
-loadChart();
-setInterval(()=>{if(curTab==="chart"&&document.getElementById("auto").checked)loadChart();},30000);
+async function init(){
+ try{const m=await (await fetch("/api/meta")).json(); SYMBOLS=m.symbols||["RIH7"];}catch(e){SYMBOLS=["RIH7"];}
+ SYMBOLS.forEach(s=>{sel.appendChild(new Option(s,s)); bsel.appendChild(new Option(s,s));});
+ curSymbol=SYMBOLS[0]; sel.value=curSymbol;
+ loadChart();
+ setInterval(pollWs,15000); pollWs();
+ setInterval(()=>{if(curTab==="chart"&&document.getElementById("auto").checked)loadChart();},30000);
+}
+init();
 </script>
 </body>
 </html>"""
