@@ -10,7 +10,7 @@ from datetime import datetime, timezone, timedelta
 from flask import Flask, request, jsonify
 
 app = Flask(__name__)
-VERSION = "history-v9"
+VERSION = "test1-v13"
 
 def _load_token():
     t = os.getenv("TOKEN_ALOR", "").strip()
@@ -26,602 +26,759 @@ TOKEN_ALOR = _load_token()
 BASE_URL = "https://api.alor.ru/md/history"
 WS_URL = "wss://api.alor.ru/ws"
 HEADERS = {"Authorization": f"Bearer {TOKEN_ALOR}"}
+BASE_TF = 300
 TFS = [60, 300, 3600, 14400, 86400]
 TF_NAMES = {60: "1м", 300: "5м", 3600: "1ч", 14400: "4ч", 86400: "1д"}
-CANDIDATE_SYMBOLS = ["RIH7", "MXH7", "BRF7", "NGZ6", "GDH7", "SVH7", "SRH7"]
-BOARD = {s: "RFUD" for s in CANDIDATE_SYMBOLS}
-HIST_FAMILIES = ["RI", "MX", "BR", "NG", "GD", "SV", "SR"]
-HIST_MONTHS = ["H5", "M5", "U5", "Z5", "H6", "M6", "U6", "Z6", "H7"]
-HISTORY_SYMBOLS = {f: [f + m for m in HIST_MONTHS] for f in HIST_FAMILIES}
+AGG_TFS = [300, 900, 1800, 3600, 14400, 86400]
+AGG_NAMES = {300: "5м", 900: "15м", 1800: "30м", 3600: "1ч", 14400: "4ч", 86400: "1д"}
+SYMBOLS = ["RIH7", "MXH7", "BRF7", "NGZ6", "GDH7", "SVH7", "SRH7"]
+CONT_NAMES = {"RI": "RTS", "MX": "MOEX", "BR": "Brent", "NG": "Gas", "GD": "Gold", "SV": "Silver", "SR": "SR"}
+QUARTERS = [("H", 3), ("M", 6), ("U", 9), ("Z", 12)]
 MSK = timezone(timedelta(hours=3))
-CHART_DAYS = {60: 2, 300: 10, 3600: 30, 14400: 180, 86400: 365}
-MAX_HIST_BARS = 30000
-HIST_CACHE = {}
-HIST_TTL = 900
+CHART_DAYS = {60: 2, 300: 12, 3600: 40, 14400: 200, 86400: 400}
+STRATEGY = "Тест1"
 
 DB_DIR = "/data" if os.path.isdir("/data") else "."
 DB_PATH = os.path.join(DB_DIR, "trades.db")
 
 def get_db():
-    conn = sqlite3.connect(DB_PATH)
-    conn.row_factory = sqlite3.Row
-    conn.execute("""CREATE TABLE IF NOT EXISTS trades (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        ts TEXT, symbol TEXT, direction TEXT,
-        entry REAL, stop REAL, target REAL,
-        lots REAL, point_value REAL, note TEXT,
-        status TEXT DEFAULT 'open', exit_price REAL)""")
-    conn.execute("""CREATE TABLE IF NOT EXISTS backtest_trades (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        run_id TEXT, strategy TEXT, symbol TEXT, tf INTEGER,
-        direction TEXT, entry_time INTEGER, entry REAL,
-        stop REAL, target REAL, exit_time INTEGER,
-        exit_price REAL, result_r REAL, result_rub REAL, note TEXT)""")
-    conn.execute("""CREATE TABLE IF NOT EXISTS backtest_runs (
-        id TEXT PRIMARY KEY, strategy TEXT, symbol TEXT, tf INTEGER,
-        period TEXT, started TEXT, total_trades INTEGER,
-        wins INTEGER, losses INTEGER, total_pnl REAL, pf REAL, winrate REAL)""")
-    conn.execute("""CREATE TABLE IF NOT EXISTS delta_bars (
-        symbol TEXT, tf INTEGER, time INTEGER, delta REAL,
-        PRIMARY KEY (symbol, tf, time))""")
-    conn.commit()
-    return conn
+    c = sqlite3.connect(DB_PATH, timeout=30)
+    c.row_factory = sqlite3.Row
+    c.execute("""CREATE TABLE IF NOT EXISTS trades (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT, symbol TEXT, direction TEXT,
+        entry REAL, stop REAL, target REAL, lots REAL, point_value REAL, note TEXT,
+        status TEXT DEFAULT 'open', exit_price REAL, result_r REAL)""")
+    c.execute("""CREATE TABLE IF NOT EXISTS hist_bars (
+        symbol TEXT, time INTEGER, o REAL, h REAL, l REAL, c REAL, v REAL,
+        PRIMARY KEY (symbol, time))""")
+    c.execute("""CREATE TABLE IF NOT EXISTS delta_bars (
+        symbol TEXT, tf INTEGER, time INTEGER, delta REAL, PRIMARY KEY (symbol, tf, time))""")
+    c.execute("""CREATE TABLE IF NOT EXISTS settings (k TEXT PRIMARY KEY, v TEXT)""")
+    try:
+        c.execute("ALTER TABLE trades ADD COLUMN result_r REAL")
+    except Exception: pass
+    c.commit()
+    return c
 
-@app.route("/api/trades", methods=["GET"])
-def trades_get():
-    conn = get_db()
-    rows = conn.execute("SELECT * FROM trades ORDER BY id DESC").fetchall()
-    conn.close()
-    return jsonify([dict(r) for r in rows])
+def setting(k, v=None):
+    c = get_db()
+    if v is None:
+        r = c.execute("SELECT v FROM settings WHERE k=?", (k,)).fetchone(); c.close()
+        return r["v"] if r else ""
+    c.execute("INSERT OR REPLACE INTO settings (k,v) VALUES (?,?)", (k, v)); c.commit(); c.close()
 
-@app.route("/api/trades", methods=["POST"])
-def trades_add():
-    d = request.get_json(force=True)
-    conn = get_db()
-    cur = conn.execute(
-        "INSERT INTO trades (ts, symbol, direction, entry, stop, target, lots, point_value, note, status) VALUES (?,?,?,?,?,?,?,?,?,'open')",
-        (time.strftime("%Y-%m-%d %H:%M"), d.get("symbol"), d.get("direction"),
-         float(d.get("entry")), float(d.get("stop")), float(d.get("target")),
-         float(d.get("lots", 1)), float(d.get("point_value", 10)), d.get("note", "")))
-    conn.commit(); tid = cur.lastrowid; conn.close()
-    return jsonify({"ok": True, "id": tid})
+def store_put(symbol, bars):
+    if not bars: return 0
+    rows = [(symbol, int(b["time"]), float(b["open"]), float(b["high"]), float(b["low"]),
+             float(b["close"]), float(b.get("volume", 0))) for b in bars]
+    c = get_db()
+    c.executemany("INSERT OR REPLACE INTO hist_bars (symbol,time,o,h,l,c,v) VALUES (?,?,?,?,?,?,?)", rows)
+    c.commit(); c.close(); return len(rows)
 
-@app.route("/api/trades/<int:tid>/close", methods=["POST"])
-def trades_close(tid):
-    d = request.get_json(force=True)
-    conn = get_db()
-    conn.execute("UPDATE trades SET status='closed', exit_price=? WHERE id=?", (float(d.get("exit_price")), tid))
-    conn.commit(); conn.close()
-    return jsonify({"ok": True})
+def store_get(symbol, a, b):
+    c = get_db()
+    rows = c.execute("SELECT time,o,h,l,c,v FROM hist_bars WHERE symbol=? AND time BETWEEN ? AND ? ORDER BY time",
+                     (symbol, a, b)).fetchall()
+    c.close()
+    return [{"time": r["time"], "open": r["o"], "high": r["h"], "low": r["l"], "close": r["c"], "volume": r["v"]} for r in rows]
 
-@app.route("/api/trades/<int:tid>", methods=["DELETE"])
-def trades_delete(tid):
-    conn = get_db()
-    conn.execute("DELETE FROM trades WHERE id=?", (tid,))
-    conn.commit(); conn.close()
-    return jsonify({"ok": True})
+def agg(bars, tf):
+    if tf == BASE_TF: return bars
+    out = {}
+    for b in bars:
+        t = b["time"]
+        k = ((t + 10800) // 86400) * 86400 - 10800 if tf >= 86400 else t // tf * tf
+        cur = out.get(k)
+        if cur is None:
+            out[k] = {"time": k, "open": b["open"], "high": b["high"], "low": b["low"],
+                      "close": b["close"], "volume": b["volume"]}
+        else:
+            cur["high"] = max(cur["high"], b["high"]); cur["low"] = min(cur["low"], b["low"])
+            cur["close"] = b["close"]; cur["volume"] += b["volume"]
+    return [out[k] for k in sorted(out)]
 
-def dedupe_sort(candles):
+def third_thursday(y, m):
+    d = datetime(y, m, 1, tzinfo=MSK)
+    return datetime(y, m, 1 + ((3 - d.weekday()) % 7) + 14, tzinfo=MSK)
+
+def contracts_for(fam, a, b):
+    s = datetime.fromtimestamp(a, MSK); e = datetime.fromtimestamp(b, MSK)
+    out = []
+    for y in range(s.year - 1, e.year + 2):
+        for letter, m in QUARTERS:
+            exp = third_thursday(y, m); life = exp - timedelta(days=110)
+            if exp.timestamp() >= a - 86400 and life.timestamp() <= b + 86400:
+                out.append((exp.timestamp(), fam + letter + str(y)[2:], int(life.timestamp())))
+    out.sort(key=lambda x: x[0])
+    seen = set(); res = []
+    for exp, code, life in out:
+        if code not in seen:
+            seen.add(code); res.append({"code": code, "life": life, "exp": int(exp)})
+    return res
+
+def build_series(fam, a, b, adjust=True):
+    parts = contracts_for(fam, a, b)
+    codes = [p["code"] for p in parts]
+    data = {}
+    for code in codes:
+        bars = store_get(code, a, b)
+        if bars: data[code] = bars
+    label = CONT_NAMES.get(fam, fam)
+    if not data:
+        return {"candles": [], "rolls": [], "contracts": [], "symbol": label}
+    order = [c for c in codes if c in data]
+    if len(order) == 1:
+        code = order[0]
+        return {"candles": data[code], "rolls": [], "contracts": [code], "symbol": label}
+    dv = {}; db_ = {}
+    for code in order:
+        for bar in data[code]:
+            d = datetime.fromtimestamp(bar["time"], MSK).date()
+            dv.setdefault(d, {}).setdefault(code, 0.0); dv[d][code] += bar["volume"]
+            db_.setdefault(d, {}).setdefault(code, []).append(bar)
+    days = sorted(dv); ci = 0; active = {}
+    for d in days:
+        vols = dv[d]; bi = ci; bv = vols.get(order[ci], -1)
+        for i in range(ci, len(order)):
+            v = vols.get(order[i], -1)
+            if v > bv: bv = v; bi = i
+        if bv < 0:
+            for i in range(len(order) - 1, -1, -1):
+                if order[i] in vols: bi = max(ci, i); break
+        ci = bi; active[d] = order[ci]
+    segs = []
+    for d in days:
+        code = active[d]
+        bars = sorted(db_[d].get(code, []), key=lambda x: x["time"])
+        if not bars: continue
+        if segs and segs[-1][0] == code: segs[-1][1].extend(bars)
+        else: segs.append([code, list(bars)])
+    gaps = [segs[k + 1][1][0]["open"] - segs[k][1][-1]["close"] for k in range(len(segs) - 1)]
+    offs = [0.0] * len(segs)
+    if adjust:
+        acc = 0.0
+        for k in range(len(segs) - 2, -1, -1):
+            acc += gaps[k]; offs[k] = acc
+    candles = []; rolls = []
+    for k, (code, bars) in enumerate(segs):
+        off = offs[k]
+        if k > 0:
+            rolls.append({"time": bars[0]["time"], "from": segs[k - 1][0], "to": code})
+        for bar in bars:
+            candles.append({"time": bar["time"], "open": bar["open"] + off, "high": bar["high"] + off,
+                            "low": bar["low"] + off, "close": bar["close"] + off, "volume": bar["volume"]})
+    return {"candles": candles, "rolls": rolls, "contracts": [s[0] for s in segs], "symbol": label}
+
+def dedupe_sort(cs):
     seen = set(); out = []
-    for c in candles:
+    for c in cs:
         t = c.get("time")
         if t is None or t in seen: continue
         seen.add(t); out.append(c)
-    out.sort(key=lambda c: c["time"])
-    return out
+    out.sort(key=lambda c: c["time"]); return out
 
-def fetch_candles_range(symbol, tf, from_ts, to_ts):
-    max_chunk = tf * 500
-    chunks = []; cur = from_ts
-    while cur < to_ts:
-        cur_to = min(cur + max_chunk, to_ts)
-        params = {"symbol": symbol, "exchange": "MOEX", "from": cur, "to": cur_to, "tf": tf}
+def fetch_range(symbol, tf, a, b):
+    chunk = tf * 500; got = []; cur = a
+    while cur < b:
+        to = min(cur + chunk, b)
         try:
-            r = requests.get(BASE_URL, headers=HEADERS, params=params, timeout=20)
+            r = requests.get(BASE_URL, headers=HEADERS,
+                             params={"symbol": symbol, "exchange": "MOEX", "from": cur, "to": to, "tf": tf}, timeout=20)
             if r.status_code != 200:
-                time.sleep(0.6)
-                r = requests.get(BASE_URL, headers=HEADERS, params=params, timeout=20)
+                time.sleep(0.5)
+                r = requests.get(BASE_URL, headers=HEADERS,
+                                 params={"symbol": symbol, "exchange": "MOEX", "from": cur, "to": to, "tf": tf}, timeout=20)
             if r.status_code == 200:
                 h = r.json().get("history", [])
-                if h: chunks.extend(h)
+                if h: got.extend(h)
         except Exception as e:
-            print("fetch err:", e)
-        cur = cur_to
-        time.sleep(0.03)
-    return dedupe_sort(chunks)
+            print("fetch:", e)
+        cur = to; time.sleep(0.03)
+    return dedupe_sort(got)
 
-def hist_get(symbol, tf, from_ts, to_ts):
-    key = (symbol, tf, from_ts, to_ts)
-    now = time.time()
-    hit = HIST_CACHE.get(key)
-    if hit and now - hit[0] < HIST_TTL:
-        return hit[1]
-    data = fetch_candles_range(symbol, tf, from_ts, to_ts)
-    HIST_CACHE[key] = (now, data)
-    if len(HIST_CACHE) > 8:
-        oldest = sorted(HIST_CACHE.items(), key=lambda kv: kv[1][0])[0][0]
-        HIST_CACHE.pop(oldest, None)
-    return data
-
-def delta_map_for(symbol, tf, from_ts, to_ts):
-    out = {}
-    try:
-        conn = get_db()
-        rows = conn.execute("SELECT time,delta FROM delta_bars WHERE symbol=? AND tf=? AND time BETWEEN ? AND ?",
-                            (symbol, tf, from_ts, to_ts)).fetchall()
-        conn.close()
-        for r in rows: out[r["time"]] = r["delta"]
-    except Exception: pass
-    with DELTA_LOCK:
-        live = DELTA_STATE.get(symbol, {}).get("buckets", {}).get(tf, {})
-        for t, v in live.items():
-            if from_ts <= t <= to_ts: out[t] = v
-    return out
-
-def validate_symbols():
-    active = []; now = int(time.time())
-    for s in CANDIDATE_SYMBOLS:
+def validate():
+    act = []; now = int(time.time())
+    for s in SYMBOLS:
         try:
-            h = fetch_candles_range(s, 300, now - 3 * 86400, now)
-            if h: active.append(s)
-            else: print("SKIP invalid symbol:", s)
-        except Exception:
-            print("SKIP invalid symbol:", s)
-    return active or ["RIH7"]
+            if fetch_range(s, 300, now - 3 * 86400, now): act.append(s)
+        except Exception: pass
+    return act or ["RIH7"]
 
-ACTIVE_SYMBOLS = validate_symbols()
-print("=== TERMINAL", VERSION, "| ACTIVE:", ACTIVE_SYMBOLS, "===")
+ACTIVE = validate()
+print("=== TERMINAL", VERSION, "| ACTIVE:", ACTIVE, "===")
 
-DELTA_LOCK = threading.Lock()
-DELTA_STATE = {}
-GUID_META = {}
-CURRENT_WS = None
-WS_CANDLES = {s: {tf: {} for tf in TFS} for s in CANDIDATE_SYMBOLS}
-FOCUS = {"symbol": ACTIVE_SYMBOLS[0], "tf": 300}
-WS_INFO = {"connected": False, "messages": 0, "errors": [], "token_type": "none",
-           "auth_attempts": [], "sub_errors": [], "last_messages": [],
-           "candles_received": 0, "trades_received": 0, "delta_saved": 0}
+# ---------- live ----------
+LOCK = threading.Lock()
+DELTA = {}
+GUID = {}
+WSOK = {"connected": False, "errors": [], "trades": 0, "saved": 0}
+LIVE = {s: {tf: {} for tf in TFS} for s in SYMBOLS}
+FOCUS = {"symbol": ACTIVE[0], "tf": 300}
 
-def get_jwt():
-    attempts = []
-    for name, url, mode in [
-        ("POST oauth/refresh json", "https://oauth.alor.ru/refresh", "json"),
-        ("POST oauth/refresh param", "https://oauth.alor.ru/refresh", "param")]:
+def jwt():
+    for mode in ("json", "param"):
         try:
-            if mode == "json":
-                r = requests.post(url, json={"token": TOKEN_ALOR}, timeout=10)
-            else:
-                r = requests.post(url, params={"token": TOKEN_ALOR}, timeout=10)
-            attempts.append({"m": name, "s": r.status_code})
+            r = (requests.post("https://oauth.alor.ru/refresh", json={"token": TOKEN_ALOR}, timeout=10)
+                 if mode == "json" else
+                 requests.post("https://oauth.alor.ru/refresh", params={"token": TOKEN_ALOR}, timeout=10))
             if r.status_code == 200:
-                data = r.json()
-                tok = data.get("AccessToken") or data.get("accessToken") or data.get("token")
-                if tok:
-                    WS_INFO["auth_attempts"] = attempts
-                    return tok
-        except Exception as e:
-            attempts.append({"m": name, "e": str(e)[:60]})
-    WS_INFO["auth_attempts"] = attempts
+                d = r.json(); t = d.get("AccessToken") or d.get("accessToken") or d.get("token")
+                if t: return t
+        except Exception: pass
     return None
 
 def new_state():
-    return {"seen": set(), "last_count": 0, "sample": None, "buckets": {tf: {} for tf in TFS}}
+    return {"seen": set(), "n": 0, "buckets": {tf: {} for tf in TFS}}
 
-def norm_trade(tr):
-    s = str(tr.get("side", "")).lower()
-    if s in ("b", "buy"): sign = 1
-    elif s in ("s", "sell"): sign = -1
-    else: return None
-    ts = tr.get("timestamp") or tr.get("ts") or tr.get("time")
-    if ts is None or isinstance(ts, str): return None
+def ingest_trade(sym, tr):
+    side = str(tr.get("side", "")).lower()
+    sign = 1 if side in ("b", "buy") else (-1 if side in ("s", "sell") else None)
+    if sign is None: return
+    ts = tr.get("timestamp") or tr.get("time")
+    if ts is None or isinstance(ts, str): return
     try:
-        ts = int(ts); qty = float(tr.get("qty") or tr.get("volume") or tr.get("q") or 0)
-    except (ValueError, TypeError): return None
+        ts = int(ts); qty = float(tr.get("qty") or tr.get("volume") or 0)
+    except (ValueError, TypeError): return
     if ts > 10 ** 12: ts //= 1000
-    return sign, ts, qty
-
-def ingest_trade(symbol, tr):
-    nt = norm_trade(tr)
-    if nt is None: return
-    sign, ts, qty = nt
     key = (tr.get("id"), ts)
-    with DELTA_LOCK:
-        st = DELTA_STATE.setdefault(symbol, new_state())
+    with LOCK:
+        st = DELTA.setdefault(sym, new_state())
         if key in st["seen"]: return
-        st["seen"].add(key); st["last_count"] += 1; st["sample"] = tr
-        WS_INFO["trades_received"] += 1
+        st["seen"].add(key); st["n"] += 1; WSOK["trades"] += 1
         for tf in TFS:
             b = ts // tf * tf
             st["buckets"][tf][b] = st["buckets"][tf].get(b, 0) + sign * qty
         if len(st["seen"]) > 300000: st["seen"].clear()
-        for tf in TFS:
-            bk = st["buckets"][tf]
-            if len(bk) > 5000:
-                cutoff = sorted(bk.keys())[-3000]
-                st["buckets"][tf] = {k: v for k, v in bk.items() if k >= cutoff}
 
-def ingest_candle(symbol, tf, bar):
+def ingest_candle(sym, tf, bar):
     try:
-        t = int(bar["time"]); o = float(bar["open"]); h = float(bar["high"])
-        l = float(bar["low"]); c = float(bar["close"]); v = float(bar.get("volume", 0))
+        rec = {"time": int(bar["time"]), "open": float(bar["open"]), "high": float(bar["high"]),
+               "low": float(bar["low"]), "close": float(bar["close"]), "volume": float(bar.get("volume", 0))}
     except (KeyError, ValueError, TypeError): return
-    with DELTA_LOCK:
-        if symbol not in WS_CANDLES: return
-        WS_CANDLES[symbol][tf][t] = {"time": t, "open": o, "high": h, "low": l, "close": c, "volume": v}
-        WS_INFO["candles_received"] += 1
-        if len(WS_CANDLES[symbol][tf]) > 6000:
-            cutoff = sorted(WS_CANDLES[symbol][tf].keys())[-4000]
-            WS_CANDLES[symbol][tf] = {k: v for k, v in WS_CANDLES[symbol][tf].items() if k >= cutoff}
+    with LOCK:
+        if sym in LIVE: LIVE[sym][tf][rec["time"]] = rec
 
-def ws_on_open(ws):
-    global CURRENT_WS
-    CURRENT_WS = ws; WS_INFO["connected"] = True; GUID_META.clear()
-    token = WS_INFO.get("jwt") or TOKEN_ALOR
-    for s in ACTIVE_SYMBOLS:
-        g = str(uuid.uuid4()); GUID_META[g] = {"symbol": s, "tf": None}
-        ws.send(json.dumps({"opcode": "AllTradesGetAndSubscribe", "guid": g, "token": token,
-                            "code": s, "exchange": "MOEX",
-                            "instrumentGroup": BOARD.get(s, "RFUD"), "format": "Simple"}))
+def on_open(ws):
+    WSOK["connected"] = True; GUID.clear()
+    tok = WSOK.get("jwt") or TOKEN_ALOR
+    for s in ACTIVE:
+        g = str(uuid.uuid4()); GUID[g] = s
+        ws.send(json.dumps({"opcode": "AllTradesGetAndSubscribe", "guid": g, "token": tok, "code": s,
+                            "exchange": "MOEX", "instrumentGroup": "RFUD", "format": "Simple"}))
 
-def ws_on_message(ws, message):
-    WS_INFO["messages"] += 1
-    WS_INFO["last_messages"] = (WS_INFO["last_messages"] + [message[:200]])[-5:]
-    try: msg = json.loads(message)
+def on_msg(ws, m):
+    try: msg = json.loads(m)
     except Exception: return
-    code = msg.get("httpCode")
-    if code is not None and code != 200:
-        WS_INFO["sub_errors"] = (WS_INFO["sub_errors"] + [message[:200]])[-5:]
-        return
-    meta = GUID_META.get(msg.get("guid")); data = msg.get("data")
-    if not meta or data is None: return
-    items = data if isinstance(data, list) else [data]
-    for it in items:
-        if isinstance(it, dict): ingest_trade(meta["symbol"], it)
+    if msg.get("httpCode") not in (None, 200): return
+    s = GUID.get(msg.get("guid")); d = msg.get("data")
+    if not s or d is None: return
+    for it in (d if isinstance(d, list) else [d]):
+        if isinstance(it, dict): ingest_trade(s, it)
 
-def ws_on_error(ws, error):
-    WS_INFO["connected"] = False
-    WS_INFO["errors"] = (WS_INFO["errors"] + [str(error)[:80]])[-5:]
+def on_err(ws, e):
+    WSOK["connected"] = False
+    WSOK["errors"] = (WSOK["errors"] + [str(e)[:80]])[-5:]
 
-def ws_on_close(ws, code, msg):
-    WS_INFO["connected"] = False
+def on_close(ws, a, b): WSOK["connected"] = False
 
-def ws_run():
+def ws_loop():
     while True:
-        jwt = get_jwt()
-        if jwt: WS_INFO["jwt"] = jwt; WS_INFO["token_type"] = "jwt"
-        else: WS_INFO["jwt"] = None; WS_INFO["token_type"] = "refresh-uuid"
+        t = jwt(); WSOK["jwt"] = t
         try:
-            w = websocket.WebSocketApp(WS_URL, on_open=ws_on_open, on_message=ws_on_message,
-                                       on_error=ws_on_error, on_close=ws_on_close)
+            w = websocket.WebSocketApp(WS_URL, on_open=on_open, on_message=on_msg, on_error=on_err, on_close=on_close)
             w.run_forever(ping_interval=30, ping_timeout=15)
         except Exception as e:
-            WS_INFO["errors"] = (WS_INFO["errors"] + [str(e)[:80]])[-5:]
+            WSOK["errors"] = (WSOK["errors"] + [str(e)[:80]])[-5:]
         time.sleep(5)
 
-def ws_watchdog():
-    while True:
-        time.sleep(25 * 60)
-        jwt = get_jwt()
-        if jwt: WS_INFO["jwt"] = jwt
-        if CURRENT_WS:
-            try: CURRENT_WS.close()
-            except Exception: pass
-
-def refresh_candles_once():
-    token = WS_INFO.get("jwt") or get_jwt()
-    if not token: return
+def candle_ping():
+    tok = WSOK.get("jwt") or jwt()
+    if not tok: return
     s = FOCUS["symbol"]; tf = FOCUS["tf"]; g = str(uuid.uuid4())
-    def on_open(ws):
-        ws.send(json.dumps({"opcode": "CandlesGetAndSubscribe", "guid": g, "token": token,
-                            "code": s, "exchange": "MOEX",
-                            "instrumentGroup": BOARD.get(s, "RFUD"), "tf": tf, "format": "Simple"}))
-    def on_msg(ws, m):
+    def op(w):
+        w.send(json.dumps({"opcode": "CandlesGetAndSubscribe", "guid": g, "token": tok, "code": s,
+                           "exchange": "MOEX", "instrumentGroup": "RFUD", "tf": tf, "format": "Simple"}))
+    def ms(w, m):
         try: msg = json.loads(m)
         except Exception: return
-        if msg.get("httpCode") not in (None, 200): return
         if msg.get("guid") != g: return
-        data = msg.get("data")
-        if data is None: return
-        items = data if isinstance(data, list) else [data]
-        for it in items:
+        d = msg.get("data")
+        if d is None: return
+        for it in (d if isinstance(d, list) else [d]):
             if isinstance(it, dict) and "open" in it: ingest_candle(s, tf, it)
-    def on_err(ws, e): pass
-    w = websocket.WebSocketApp(WS_URL, on_open=on_open, on_message=on_msg, on_error=on_err)
-    timer = threading.Timer(4.0, lambda: w.close()); timer.daemon = True; timer.start()
+    w = websocket.WebSocketApp(WS_URL, on_open=op, on_message=ms)
+    t = threading.Timer(4.0, lambda: w.close()); t.daemon = True; t.start()
     try: w.run_forever()
     except Exception: pass
-    timer.cancel()
+    t.cancel()
 
-def candles_refresher():
+def candle_loop():
     while True:
-        refresh_candles_once(); time.sleep(5)
+        candle_ping(); time.sleep(5)
 
-def delta_flusher():
+def flush_loop():
     while True:
         time.sleep(60)
         try:
-            with DELTA_LOCK:
-                snap = {s: {tf: dict(list(st["buckets"][tf].items())[-400:]) for tf in TFS}
-                        for s, st in DELTA_STATE.items()}
-            rows = []
-            for s, tfs in snap.items():
-                for tf, buckets in tfs.items():
-                    for t, v in buckets.items(): rows.append((s, tf, t, v))
+            with LOCK:
+                snap = {s: {tf: dict(list(st["buckets"][tf].items())[-400:]) for tf in TFS} for s, st in DELTA.items()}
+            rows = [(s, tf, t, v) for s, tfs in snap.items() for tf, bk in tfs.items() for t, v in bk.items()]
             if rows:
-                conn = get_db()
-                conn.executemany("INSERT OR REPLACE INTO delta_bars (symbol,tf,time,delta) VALUES (?,?,?,?)", rows)
-                conn.commit(); conn.close()
-                WS_INFO["delta_saved"] += len(rows)
+                c = get_db()
+                c.executemany("INSERT OR REPLACE INTO delta_bars (symbol,tf,time,delta) VALUES (?,?,?,?)", rows)
+                c.commit(); c.close(); WSOK["saved"] += len(rows)
         except Exception as e:
-            print("delta flush err:", e)
+            print("flush:", e)
 
-with DELTA_LOCK:
-    for s in ACTIVE_SYMBOLS: DELTA_STATE.setdefault(s, new_state())
-threading.Thread(target=ws_run, daemon=True).start()
-threading.Thread(target=ws_watchdog, daemon=True).start()
-threading.Thread(target=candles_refresher, daemon=True).start()
-threading.Thread(target=delta_flusher, daemon=True).start()
+with LOCK:
+    for s in ACTIVE: DELTA.setdefault(s, new_state())
+threading.Thread(target=ws_loop, daemon=True).start()
+threading.Thread(target=candle_loop, daemon=True).start()
+threading.Thread(target=flush_loop, daemon=True).start()
 
-@app.route("/api/version")
-def api_version():
-    return jsonify({"version": VERSION, "active": ACTIVE_SYMBOLS, "focus": FOCUS})
+def live_candles(sym, tf):
+    now = int(time.time())
+    with LOCK:
+        m = LIVE.get(sym, {}).get(tf, {})
+        if m and now - max(m) < 1800:
+            return sorted(m.values(), key=lambda c: c["time"])
+    return fetch_range(sym, tf, now - CHART_DAYS.get(tf, 12) * 86400, now)
 
+# ---------- strategy Тест1 ----------
+P0 = {"sess_from": "07:20", "sess_to": "22:00", "sess_mult": 1.0, "bar_mult": 2.0, "range_mult": 1.0,
+      "close_pct": 15.0, "eng_min": 1, "eng_max": 4, "eng_vol": 0.30, "narrow_r": 0.5, "narrow_m": 3.0,
+      "retest": 12, "buf": 0.0, "r1": 2.0, "r2": 4.0, "reverse": True, "hold": 240}
+
+def mins(s):
+    try:
+        h, m = str(s).strip().split(":"); return int(h) * 60 + int(m)
+    except Exception: return None
+
+class Ctx:
+    def __init__(self, cs, p):
+        self.cs = cs; self.p = p
+        self.sf = mins(p["sess_from"]) or 440
+        self.st = mins(p["sess_to"]) or 1320
+        self.dates = []; self.uniq = []; self.pos = {}; self.vs = {}; self.cn = {}
+        for c in cs:
+            d = datetime.fromtimestamp(c["time"], MSK).date(); self.dates.append(d)
+            if d not in self.pos:
+                self.pos[d] = len(self.uniq); self.uniq.append(d); self.vs[d] = 0.0; self.cn[d] = 0
+            self.vs[d] += c["volume"]; self.cn[d] += 1
+    def ins(self, ts):
+        t = datetime.fromtimestamp(ts, MSK); m = t.hour * 60 + t.minute
+        return self.sf <= m <= self.st
+    def signal(self, i):
+        p = self.p; cs = self.cs
+        if i < 31: return None
+        c = cs[i]; hi = c["high"]; lo = c["low"]; rng = hi - lo
+        if rng <= 0: return None
+        w = cs[i - 30:i]
+        av = sum(x["volume"] for x in w) / 30.0
+        ar = sum(x["high"] - x["low"] for x in w) / 30.0
+        k = self.pos[self.dates[i]]; prev = self.uniq[max(0, k - 2):k]
+        sa = None
+        if len(prev) >= 2:
+            tv = sum(self.vs[d] for d in prev); tc = sum(self.cn[d] for d in prev)
+            if tc > 0: sa = tv / tc
+        if not ((sa is not None and c["volume"] > sa * float(p["sess_mult"])) or c["volume"] > av * float(p["bar_mult"])):
+            return None
+        if rng <= ar * float(p["range_mult"]): return None
+        cp = (c["close"] - lo) / rng; pct = float(p["close_pct"]) / 100.0
+        if cp >= 1.0 - pct: d = "long"
+        elif cp <= pct: d = "short"
+        else: return None
+        emin = max(1, int(p["eng_min"])); emax = max(emin, int(p["eng_max"])); ne = 0
+        for k2 in range(1, emax + 1):
+            seg = cs[i - k2:i]
+            if hi >= max(x["high"] for x in seg) and lo <= min(x["low"] for x in seg): ne = k2
+            else: break
+        if ne < emin: return None
+        seg = cs[i - ne:i]
+        vseg = sum(x["volume"] for x in seg)
+        arseg = sum(x["high"] - x["low"] for x in seg) / ne
+        if arseg < ar * float(p["narrow_r"]):
+            if c["volume"] < vseg * float(p["narrow_m"]) or rng < arseg * float(p["narrow_m"]): return None
+        elif c["volume"] < vseg * float(p["eng_vol"]): return None
+        if d == "long":
+            if c["close"] <= max(x["open"] for x in seg): return None
+            stop = lo - float(p["buf"])
+        else:
+            if c["close"] >= min(x["open"] for x in seg): return None
+            stop = hi + float(p["buf"])
+        if not self.ins(c["time"]): return None
+        return {"i": i, "time": c["time"], "dir": d, "mid": (hi + lo) / 2.0, "stop": stop, "ne": ne}
+
+def backtest(cs, p):
+    ctx = Ctx(cs, p); n = len(cs)
+    sigs = []; by = {}
+    for i in range(31, n):
+        s = ctx.signal(i)
+        if s: sigs.append(s); by[i] = s
+    r1 = float(p["r1"]); r2 = float(p["r2"]); retest = max(1, int(p["retest"]))
+    rev = bool(p["reverse"]); hold = max(1, int(p["hold"]))
+    trades = []; until = -1
+    for s in sigs:
+        i = s["i"]
+        if i <= until: continue
+        d = s["dir"]; mid = s["mid"]; stop0 = s["stop"]
+        entry = None; ei = None
+        for j in range(i + 1, min(i + 1 + retest, n)):
+            b = cs[j]
+            if d == "long":
+                if b["low"] <= stop0: break
+                if b["low"] <= mid and ctx.ins(b["time"]): entry = mid; ei = j; break
+            else:
+                if b["high"] >= stop0: break
+                if b["high"] >= mid and ctx.ins(b["time"]): entry = mid; ei = j; break
+        if entry is None: continue
+        risk = (entry - stop0) if d == "long" else (stop0 - entry)
+        if risk <= 0: continue
+        t1 = entry + r1 * risk if d == "long" else entry - r1 * risk
+        t2 = entry + r2 * risk if d == "long" else entry - r2 * risk
+        p1 = p2 = 0.5; real = 0.0; cur = stop0; t1ok = False; be = False; ex = []; fi = ei
+        for j in range(ei, min(ei + hold, n)):
+            b = cs[j]
+            hit = (b["low"] <= cur) if d == "long" else (b["high"] >= cur)
+            if hit:
+                w = p1 + p2
+                if w > 0:
+                    real += w * ((cur - entry) / risk if d == "long" else (entry - cur) / risk); ex.append((w, cur))
+                p1 = p2 = 0.0; fi = j; break
+            if p1 > 0 and ((b["high"] >= t1) if d == "long" else (b["low"] <= t1)):
+                real += p1 * r1; ex.append((p1, t1)); p1 = 0.0; t1ok = True; cur = entry; be = True
+            if p2 > 0 and ((b["high"] >= t2) if d == "long" else (b["low"] <= t2)):
+                real += p2 * r2; ex.append((p2, t2)); p2 = 0.0; fi = j; break
+            if rev and j > i:
+                rs = by.get(j)
+                if rs and rs["dir"] != d:
+                    w = p1 + p2
+                    if w > 0:
+                        px = b["close"]
+                        real += w * ((px - entry) / risk if d == "long" else (entry - px) / risk); ex.append((w, px))
+                    p1 = p2 = 0.0; fi = j; break
+            fi = j
+        if p1 + p2 > 0:
+            px = cs[fi]["close"]; w = p1 + p2
+            real += w * ((px - entry) / risk if d == "long" else (entry - px) / risk); ex.append((w, px))
+        until = fi
+        wsum = sum(w for w, _ in ex) or 1.0
+        avg = sum(w * px for w, px in ex) / wsum
+        note = "сигнал %s | поглощ. %d | T1 %s%s" % (
+            datetime.fromtimestamp(cs[i]["time"], MSK).strftime("%d.%m.%y %H:%M"),
+            s["ne"], "взят" if t1ok else "нет", " | б/у" if be else "")
+        trades.append({"entry_time": cs[ei]["time"], "entry": round(entry, 6), "stop": round(stop0, 6),
+                       "target": round(t2, 6), "target1": round(t1, 6), "direction": d,
+                       "exit_time": cs[fi]["time"], "exit_price": round(avg, 6),
+                       "result_r": round(real, 2), "bars_held": fi - ei, "note": note})
+    return trades
+
+def stats_of(trades):
+    w = [t for t in trades if t["result_r"] > 0]; l = [t for t in trades if t["result_r"] <= 0]
+    tot = sum(t["result_r"] for t in trades)
+    pw = sum(t["result_r"] for t in w); pl = abs(sum(t["result_r"] for t in l))
+    return {"total": len(trades), "wins": len(w), "losses": len(l),
+            "winrate": round(len(w) / len(trades) * 100, 1) if trades else 0,
+            "pf": round(pw / pl, 2) if pl > 0 else None, "total_r": round(tot, 2)}
+
+# ---------- history job ----------
+HIST = {"ready": False, "running": False, "done": 0, "total": 0, "log": [], "error": None, "data": None}
+
+def hist_range():
+    a = int(datetime(2026, 1, 1, tzinfo=MSK).timestamp())
+    b = min(int(time.time()), int(datetime(2026, 12, 31, 23, 59, 59, tzinfo=MSK).timestamp()))
+    return a, b
+
+def hist_job(force=False):
+    if HIST["running"]: return
+    HIST.update(running=True, done=0, total=0, log=[], error=None)
+    a, b = hist_range()
+    try:
+        parts = contracts_for("RI", a, b)
+        jobs = []
+        for p in parts:
+            aa = max(a, p["life"]); bb = min(b, p["exp"] + 86400)
+            if bb <= aa: continue
+            chunk = BASE_TF * 500; cur = aa
+            while cur < bb:
+                to = min(cur + chunk, bb); jobs.append((p["code"], cur, to)); cur = to
+        HIST["total"] = len(jobs)
+        if not force and setting("hist2026") == "1":
+            HIST["done"] = len(jobs)
+            HIST["log"].append("данные уже в локальной базе — пропускаю загрузку")
+        else:
+            for code, aa, bb in jobs:
+                try:
+                    r = requests.get(BASE_URL, headers=HEADERS,
+                                     params={"symbol": code, "exchange": "MOEX", "from": aa, "to": bb, "tf": BASE_TF}, timeout=25)
+                    if r.status_code == 200:
+                        store_put(code, r.json().get("history", []))
+                    else:
+                        HIST["log"].append("%s: HTTP %d" % (code, r.status_code))
+                except Exception as e:
+                    HIST["log"].append("%s: %s" % (code, str(e)[:60]))
+                HIST["done"] += 1
+            setting("hist2026", "1")
+        series = build_series("RI", a, b, True)
+        HIST["data"] = series
+        HIST["ready"] = bool(series["candles"])
+        if not HIST["ready"]: HIST["error"] = "по RTS за 2026 год данных не получено"
+        HIST["log"].append("готово: %d баров, контракты %s" % (len(series["candles"]), " → ".join(series["contracts"])))
+    except Exception as e:
+        HIST["error"] = str(e)[:160]
+    finally:
+        HIST["running"] = False
+
+def ensure_hist(force=False):
+    if HIST["ready"] and not force: return
+    if HIST["running"]: return
+    threading.Thread(target=hist_job, args=(force,), daemon=True).start()
+
+# ---------- online agent ----------
+AG = {"running": False, "symbol": ACTIVE[0], "tf": 300, "p": dict(P0), "cursor": 0,
+      "pending": None, "pos": None, "log": [], "opened": 0, "closed": 0, "last": 0, "error": None}
+
+def journal_open(sym, d, entry, stop, target, note):
+    c = get_db()
+    cur = c.execute("INSERT INTO trades (ts,symbol,direction,entry,stop,target,lots,point_value,note,status) VALUES (?,?,?,?,?,?,?,?,?,'open')",
+                    (time.strftime("%Y-%m-%d %H:%M"), sym, d, entry, stop, target, 1, 10, note))
+    c.commit(); tid = cur.lastrowid; c.close(); return tid
+
+def journal_close(tid, px, r, note):
+    c = get_db()
+    c.execute("UPDATE trades SET status='closed', exit_price=?, result_r=?, note=? WHERE id=?", (px, r, note, tid))
+    c.commit(); c.close()
+
+def ag_log(s):
+    AG["log"] = (AG["log"] + [time.strftime("%H:%M:%S") + " " + s])[-40:]
+
+def ag_close(px, ts, why):
+    q = AG["pos"]
+    if not q: return
+    r = (px - q["entry"]) / q["risk"] if q["dir"] == "long" else (q["entry"] - px) / q["risk"]
+    rem = q["p1"] + q["p2"]
+    if rem > 0: q["real"] += rem * r
+    q["p1"] = q["p2"] = 0.0
+    note = "Тест1 · онлайн · %s · T1 %s%s · %.2fR" % (why, "взят" if q["t1"] else "нет", " · б/у" if q["be"] else "", q["real"])
+    if q.getjid if False else q.get("jid"):
+        journal_close(q["jid"], round(px, 6), round(q["real"], 2), note)
+    AG["closed"] += 1
+    ag_log("закрыта %s @ %s (%.2fR, %s)" % (q["dir"], round(px, 2), q["real"], why))
+    AG["pos"] = None
+
+def ag_step():
+    sym = AG["symbol"]; tf = AG["tf"]; p = AG["p"]
+    cs = live_candles(sym, tf)
+    if len(cs) < 60: return
+    ctx = Ctx(cs, p)
+    sig = {}
+    for i in range(max(31, len(cs) - 400), len(cs) - 1):
+        s = ctx.signal(i)
+        if s: sig[cs[i]["time"]] = s
+    start = 0
+    if AG["cursor"]:
+        for i, c in enumerate(cs):
+            if c["time"] > AG["cursor"]: start = i; break
+        else:
+            return
+    start = max(start, 32)
+    r1 = float(p["r1"]); r2 = float(p["r2"]); retest = max(1, int(p["retest"]))
+    for i in range(start, len(cs) - 1):
+        b = cs[i]; prev_t = cs[i - 1]["time"]
+        q = AG["pos"]
+        if q:
+            hit = (b["low"] <= q["stop"]) if q["dir"] == "long" else (b["high"] >= q["stop"])
+            if hit:
+                ag_close(q["stop"], b["time"], "стоп" if not q["be"] else "б/у")
+            else:
+                if q["p1"] > 0 and ((b["high"] >= q["t1"]) if q["dir"] == "long" else (b["low"] <= q["t1"])):
+                    q["real"] += q["p1"] * r1; q["p1"] = 0.0; q["t1"] = True; q["stop"] = q["entry"]; q["be"] = True
+                    ag_log("T1 2R взят, стоп в б/у")
+                if q["p2"] > 0 and ((b["high"] >= q["t2"]) if q["dir"] == "long" else (b["low"] <= q["t2"])):
+                    q["real"] += q["p2"] * r2; q["p2"] = 0.0
+                    ag_close(q["t2"], b["time"], "тейк 4R")
+                elif p["reverse"]:
+                    rs = sig.get(prev_t)
+                    if rs and rs["dir"] != q["dir"]:
+                        ag_close(b["close"], b["time"], "обратный сигнал")
+        if not AG["pos"]:
+            pd = AG["pending"]
+            if pd:
+                killed = (b["low"] <= pd["stop"]) if pd["dir"] == "long" else (b["high"] >= pd["stop"])
+                touched = (b["low"] <= pd["mid"]) if pd["dir"] == "long" else (b["high"] >= pd["mid"])
+                if killed:
+                    AG["pending"] = None; ag_log("заявка отменена: ушли за экстремум")
+                elif touched and ctx.ins(b["time"]):
+                    entry = pd["mid"]; stop = pd["stop"]
+                    risk = (entry - stop) if pd["dir"] == "long" else (stop - entry)
+                    if risk > 0:
+                        t1 = entry + r1 * risk if pd["dir"] == "long" else entry - r1 * risk
+                        t2 = entry + r2 * risk if pd["dir"] == "long" else entry - r2 * risk
+                        jid = journal_open(sym, pd["dir"], round(entry, 6), round(stop, 6), round(t2, 6),
+                                           "Тест1 · онлайн · вход по тесту середины")
+                        AG["pos"] = {"dir": pd["dir"], "entry": entry, "stop": stop, "t1": t1, "t2": t2,
+                                     "risk": risk, "p1": 0.5, "p2": 0.5, "real": 0.0, "t1": False,
+                                     "be": False, "jid": jid, "time": b["time"]}
+                        AG["opened"] += 1
+                        ag_log("ВХОД %s @ %s, стоп %s" % (pd["dir"], round(entry, 2), round(stop, 2)))
+                    AG["pending"] = None
+                else:
+                    pd["left"] -= 1
+                    if pd["left"] <= 0:
+                        AG["pending"] = None; ag_log("заявка истекла: тест середины не пришёл")
+            if not AG["pending"]:
+                s = sig.get(prev_t)
+                if s:
+                    AG["pending"] = {"dir": s["dir"], "mid": s["mid"], "stop": s["stop"], "left": retest}
+                    ag_log("сигнал %s, ждём тест середины %s" % (s["dir"], round(s["mid"], 2)))
+        AG["cursor"] = b["time"]
+    AG["last"] = int(time.time())
+
+def ag_loop():
+    while True:
+        if AG["running"]:
+            try:
+                ag_step(); AG["error"] = None
+            except Exception as e:
+                AG["error"] = str(e)[:160]
+        time.sleep(15)
+
+threading.Thread(target=ag_loop, daemon=True).start()
+
+# ---------- api ----------
 @app.route("/api/meta")
-def api_meta():
-    return jsonify({"symbols": ACTIVE_SYMBOLS, "tf_names": TF_NAMES, "history_symbols": HISTORY_SYMBOLS})
+def meta():
+    return jsonify({"symbols": ACTIVE, "tf_names": TF_NAMES, "agg_tfs": AGG_TFS, "agg_names": AGG_NAMES,
+                    "strategy": STRATEGY, "params": P0, "version": VERSION})
 
 @app.route("/api/focus", methods=["POST"])
-def api_focus():
+def focus():
     d = request.get_json(force=True)
-    s = d.get("symbol"); tf = d.get("tf")
-    if s in ACTIVE_SYMBOLS: FOCUS["symbol"] = s
+    if d.get("symbol") in ACTIVE: FOCUS["symbol"] = d["symbol"]
     try:
-        tf = int(tf)
+        tf = int(d.get("tf"))
         if tf in TFS: FOCUS["tf"] = tf
     except (TypeError, ValueError): pass
-    return jsonify({"ok": True, "focus": FOCUS})
+    return jsonify({"ok": True})
 
 @app.route("/api/candles")
-def api_candles():
-    symbol = request.args.get("symbol", ACTIVE_SYMBOLS[0])
+def candles():
+    s = request.args.get("symbol", ACTIVE[0])
     try: tf = int(request.args.get("tf", 300))
     except ValueError: tf = 300
-    now = int(time.time())
-    with DELTA_LOCK:
-        ws_map = WS_CANDLES.get(symbol, {}).get(tf, {})
-        if ws_map:
-            last_t = max(ws_map.keys())
-            if now - last_t < 3600:
-                return jsonify(sorted(ws_map.values(), key=lambda c: c["time"]))
-    days = CHART_DAYS.get(tf, 30)
-    return jsonify(fetch_candles_range(symbol, tf, now - days * 86400, now))
-
-@app.route("/api/history_candles")
-def api_history_candles():
-    symbol = request.args.get("symbol", "RIH6").strip().upper()
-    try:
-        tf = int(request.args.get("tf", 3600))
-        from_ts = int(request.args.get("from", 0)); to_ts = int(request.args.get("to", 0))
-    except ValueError:
-        return jsonify({"error": "некорректные параметры"}), 400
-    if not from_ts or not to_ts or to_ts <= from_ts:
-        return jsonify({"error": "некорректный период"}), 400
-    est = (to_ts - from_ts) // tf
-    if est > MAX_HIST_BARS:
-        return jsonify({"error": "слишком много баров (~%d). Возьми ТФ крупнее или период короче (лимит %d)." % (est, MAX_HIST_BARS)}), 400
-    candles = hist_get(symbol, tf, from_ts, to_ts)
-    dm = delta_map_for(symbol, tf, from_ts, to_ts)
-    return jsonify({"symbol": symbol, "tf": tf, "count": len(candles), "candles": candles,
-                    "delta": [{"time": k, "delta": v} for k, v in sorted(dm.items())],
-                    "delta_real_count": len(dm)})
+    return jsonify(live_candles(s, tf))
 
 @app.route("/api/delta")
-def api_delta():
-    symbol = request.args.get("symbol", ACTIVE_SYMBOLS[0])
+def delta():
+    s = request.args.get("symbol", ACTIVE[0])
     try: tf = int(request.args.get("tf", 300))
     except ValueError: tf = 300
-    with DELTA_LOCK:
-        st = DELTA_STATE.setdefault(symbol, new_state())
-        buckets = dict(st["buckets"].get(tf, {}))
-    return jsonify([{"time": k, "delta": v} for k, v in sorted(buckets.items())])
+    with LOCK:
+        bk = dict(DELTA.setdefault(s, new_state())["buckets"].get(tf, {}))
+    return jsonify([{"time": k, "delta": v} for k, v in sorted(bk.items())])
 
-@app.route("/api/delta_debug")
-def delta_debug():
-    symbol = request.args.get("symbol", ACTIVE_SYMBOLS[0])
-    try: tf = int(request.args.get("tf", 300))
-    except ValueError: tf = 300
-    with DELTA_LOCK:
-        st = DELTA_STATE.get(symbol, {})
-        buckets = st.get("buckets", {}).get(tf, {})
-        return jsonify({"symbol": symbol, "tf": tf, "ws_connected": WS_INFO["connected"],
-                        "token_type": WS_INFO["token_type"], "ws_errors": WS_INFO["errors"],
-                        "sub_errors": WS_INFO["sub_errors"],
-                        "trades_received": st.get("last_count", 0),
-                        "candles_in_memory": len(WS_CANDLES.get(symbol, {}).get(tf, {})),
-                        "delta_saved_rows": WS_INFO["delta_saved"],
-                        "delta_buckets_count": len(buckets),
-                        "last_3_delta_buckets": sorted(buckets.items())[-3:]})
+@app.route("/api/status")
+def status():
+    s = FOCUS["symbol"]
+    with LOCK:
+        n = DELTA.get(s, {}).get("n", 0)
+    return jsonify({"ws": WSOK["connected"], "trades": n, "saved": WSOK["saved"],
+                    "agent": {"running": AG["running"], "symbol": AG["symbol"], "tf": AG["tf"],
+                              "opened": AG["opened"], "closed": AG["closed"], "log": AG["log"][-12:],
+                              "pending": AG["pending"], "error": AG["error"],
+                              "pos": ({"dir": AG["pos"]["dir"], "entry": AG["pos"]["entry"],
+                                       "stop": AG["pos"]["stop"], "t1": AG["pos"]["t1"], "t2": AG["pos"]["t2"],
+                                       "be": AG["pos"]["be"], "t1hit": AG["pos"]["t1"],
+                                       "real": round(AG["pos"]["real"], 2)} if AG["pos"] else None)}})
 
-DEFAULT_PARAMS = {"mult": 2.0, "lookback": 20, "rr": 2.0, "stop_mode": "extreme",
-                  "fixed_stop": 0.0, "breakeven": False, "session": False,
-                  "direction": "both", "delta_confirm": False, "max_hold": 240}
+@app.route("/api/history/data")
+def history_data():
+    force = request.args.get("force") == "1"
+    if force:
+        HIST["ready"] = False; HIST["data"] = None
+    ensure_hist(force)
+    if not HIST["ready"]:
+        return jsonify({"ready": False, "running": HIST["running"], "done": HIST["done"],
+                        "total": HIST["total"], "log": HIST["log"][-6:], "error": HIST["error"]})
+    a, b = hist_range()
+    d = HIST["data"]
+    return jsonify({"ready": True, "symbol": d["symbol"], "candles": d["candles"], "rolls": d["rolls"],
+                    "contracts": d["contracts"], "base_tf": BASE_TF,
+                    "from": datetime.fromtimestamp(a, MSK).strftime("%d.%m.%Y"),
+                    "to": datetime.fromtimestamp(b, MSK).strftime("%d.%m.%Y")})
 
-def in_session(ts):
-    hm = datetime.fromtimestamp(ts, MSK)
-    mins = hm.hour * 60 + hm.minute
-    return 600 <= mins <= 1125
+@app.route("/api/history/run", methods=["POST"])
+def history_run():
+    if not HIST["ready"] or not HIST["data"]:
+        return jsonify({"error": "история ещё не загружена"}), 400
+    p = dict(P0); p.update(request.get_json(force=True).get("params", {}))
+    cs = HIST["data"]["candles"]
+    trades = backtest(cs, p)
+    return jsonify({"trades": trades, "stats": stats_of(trades), "bars": len(cs), "strategy": STRATEGY})
 
-def simulate_exit(candles, i, direction, entry, stop, target, risk, be, max_hold):
-    cur_stop = stop; be_done = False
-    for j in range(i + 1, min(i + int(max_hold), len(candles))):
-        bar = candles[j]
-        if direction == "long":
-            if be and not be_done and bar["high"] >= entry + risk:
-                cur_stop = entry; be_done = True
-            if bar["low"] <= cur_stop: return cur_stop, bar["time"], j
-            if bar["high"] >= target: return target, bar["time"], j
-        else:
-            if be and not be_done and bar["low"] <= entry - risk:
-                cur_stop = entry; be_done = True
-            if bar["high"] >= cur_stop: return cur_stop, bar["time"], j
-            if bar["low"] <= target: return target, bar["time"], j
-    return None, None, None
+@app.route("/api/agent/start", methods=["POST"])
+def agent_start():
+    d = request.get_json(force=True)
+    p = dict(P0); p.update(d.get("params", {}))
+    sym = d.get("symbol") if d.get("symbol") in ACTIVE else FOCUS["symbol"]
+    AG.update(running=True, symbol=sym, tf=300, p=p, cursor=0, pending=None, pos=None,
+              opened=0, closed=0, error=None)
+    AG["log"] = []
+    ag_log("стратегия Тест1 запущена на %s (5м)" % sym)
+    return jsonify({"ok": True})
 
-def make_trade(candles, i, direction, stop_mode, fixed, rr, note_src):
-    nxt = candles[i + 1]; entry = nxt["open"]; c = candles[i]
-    if stop_mode == "fixed" and fixed > 0:
-        stop = entry - fixed if direction == "long" else entry + fixed
-    else:
-        stop = c["low"] if direction == "long" else c["high"]
-    risk = (entry - stop) if direction == "long" else (stop - entry)
-    if risk <= 0: return None
-    target = entry + risk * rr if direction == "long" else entry - risk * rr
-    return {"entry": entry, "stop": stop, "target": target, "risk": risk,
-            "entry_time": nxt["time"], "direction": direction,
-            "note": "сигнал " + datetime.fromtimestamp(note_src, MSK).strftime("%d.%m.%y %H:%M")}
+@app.route("/api/agent/stop", methods=["POST"])
+def agent_stop():
+    AG["running"] = False
+    ag_log("остановлена пользователем")
+    return jsonify({"ok": True})
 
-def strategy_breakout_volume(candles, p, dmap):
-    trades = []; open_until = -1
-    lb = int(p["lookback"]); mult = float(p["mult"])
-    for i in range(lb + 1, len(candles) - 1):
-        if i <= open_until: continue
-        c = candles[i]
-        avg = sum(x["volume"] for x in candles[i - lb:i]) / lb
-        if c["volume"] < avg * mult: continue
-        if p["session"] and not in_session(c["time"]): continue
-        direction = "long" if c["close"] > c["open"] else "short"
-        if p["direction"] != "both" and direction != p["direction"]: continue
-        if p["delta_confirm"]:
-            dv = dmap.get(c["time"])
-            if dv is None: continue
-            if direction == "long" and dv <= 0: continue
-            if direction == "short" and dv >= 0: continue
-        t = make_trade(candles, i, direction, p["stop_mode"], float(p["fixed_stop"]), float(p["rr"]), c["time"])
-        if not t: continue
-        ep, et, j = simulate_exit(candles, i, direction, t["entry"], t["stop"], t["target"], t["risk"], p["breakeven"], p["max_hold"])
-        if ep is None: continue
-        open_until = j
-        r = (ep - t["entry"]) / t["risk"] if direction == "long" else (t["entry"] - ep) / t["risk"]
-        t.update({"exit_time": et, "exit_price": ep, "result_r": round(r, 2), "bars_held": j - i})
-        t.pop("risk", None)
-        trades.append(t)
-    return trades
-
-def strategy_delta_impulse(candles, p, dmap):
-    trades = []; open_until = -1
-    lb = int(p["lookback"]); mult = float(p["mult"])
-    for i in range(lb + 1, len(candles) - 1):
-        if i <= open_until: continue
-        c = candles[i]
-        dv = dmap.get(c["time"])
-        if dv is None or dv == 0: continue
-        window = [abs(dmap.get(x["time"], 0)) for x in candles[i - lb:i]]
-        avg = sum(window) / lb
-        if avg <= 0 or abs(dv) < avg * mult: continue
-        if p["session"] and not in_session(c["time"]): continue
-        direction = "long" if dv > 0 else "short"
-        if p["direction"] != "both" and direction != p["direction"]: continue
-        t = make_trade(candles, i, direction, p["stop_mode"], float(p["fixed_stop"]), float(p["rr"]), c["time"])
-        if not t: continue
-        ep, et, j = simulate_exit(candles, i, direction, t["entry"], t["stop"], t["target"], t["risk"], p["breakeven"], p["max_hold"])
-        if ep is None: continue
-        open_until = j
-        r = (ep - t["entry"]) / t["risk"] if direction == "long" else (t["entry"] - ep) / t["risk"]
-        t.update({"exit_time": et, "exit_price": ep, "result_r": round(r, 2), "bars_held": j - i,
-                  "note": t["note"] + " | Δ " + str(int(dv))})
-        t.pop("risk", None)
-        trades.append(t)
-    return trades
-
-STRATEGY_FN = {"breakout_volume": strategy_breakout_volume, "delta_impulse": strategy_delta_impulse}
-STRATEGY_TITLES = {"breakout_volume": "№1 Перебой объёма", "delta_impulse": "№2 Импульс дельты"}
-
-def date_to_ts(date_str, end_of_day=False):
-    dt = datetime.strptime(date_str, "%Y-%m-%d").replace(tzinfo=MSK)
-    if end_of_day: dt = dt + timedelta(days=1) - timedelta(seconds=1)
-    return int(dt.timestamp())
-
-def save_run(run_id, strategy, symbol, tf, period_label, trades):
-    wins = [t for t in trades if t["result_r"] > 0]
-    losses = [t for t in trades if t["result_r"] <= 0]
-    total = sum(t["result_r"] for t in trades)
-    pw = sum(t["result_r"] for t in wins); pl = abs(sum(t["result_r"] for t in losses))
-    pf = pw / pl if pl > 0 else None
-    wr = len(wins) / len(trades) * 100 if trades else 0
-    conn = get_db()
-    conn.execute("INSERT OR REPLACE INTO backtest_runs (id,strategy,symbol,tf,period,started,total_trades,wins,losses,total_pnl,pf,winrate) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
-                 (run_id, strategy, symbol, tf, period_label, time.strftime("%Y-%m-%d %H:%M:%S"),
-                  len(trades), len(wins), len(losses), total, pf, wr))
-    for t in trades:
-        conn.execute("INSERT INTO backtest_trades (run_id,strategy,symbol,tf,direction,entry_time,entry,stop,target,exit_time,exit_price,result_r,result_rub,note) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                     (run_id, strategy, symbol, tf, t["direction"], t["entry_time"], t["entry"], t["stop"],
-                      t["target"], t["exit_time"], t["exit_price"], t["result_r"], t["result_r"] * 1000, t.get("note", "")))
-    conn.commit(); conn.close()
-    return {"total": len(trades), "wins": len(wins), "losses": len(losses), "winrate": round(wr, 1),
-            "pf": round(pf, 2) if pf is not None else None, "total_r": round(total, 2)}
-
-def run_strategy_payload(d):
-    symbol = d.get("symbol", "RIH6").strip().upper()
-    strategy = d.get("strategy", "breakout_volume")
-    tf = int(d.get("tf", 3600))
-    from_date = d.get("from_date"); to_date = d.get("to_date")
-    p = dict(DEFAULT_PARAMS); p.update(d.get("params", {}))
-    if strategy not in STRATEGY_FN: return {"error": "неизвестная стратегия"}, 400
-    if not from_date or not to_date: return {"error": "нужны даты периода"}, 400
-    from_ts = date_to_ts(from_date); to_ts = min(date_to_ts(to_date, True), int(time.time()))
-    if to_ts <= from_ts: return {"error": "некорректный период"}, 400
-    if (to_ts - from_ts) // tf > MAX_HIST_BARS:
-        return {"error": "слишком много баров: возьми ТФ крупнее или период короче"}, 400
-    candles = hist_get(symbol, tf, from_ts, to_ts)
-    if len(candles) < 30: return {"error": "недостаточно данных (%d баров)" % len(candles)}, 400
-    dmap = delta_map_for(symbol, tf, from_ts, to_ts)
-    if strategy == "delta_impulse" and not dmap:
-        return {"error": "для стратегии №2 нужна дельта: за этот период её нет (реальная дельта копится с момента запуска сервера)"}, 400
-    if p.get("delta_confirm") and not dmap:
-        return {"error": "фильтр дельты включён, но дельты за период нет — выключи фильтр или выбери период с записанной дельтой"}, 400
-    trades = STRATEGY_FN[strategy](candles, p, dmap)
-    run_id = "bt_%d_%s_%d" % (int(time.time()), symbol, tf)
-    stats = save_run(run_id, strategy, symbol, tf, from_date + ".." + to_date, trades)
-    return {"run_id": run_id, "trades": trades, "symbol": symbol, "tf": tf, "strategy": strategy,
-            "candles_loaded": len(candles), "delta_used": len(dmap), "stats": stats}, 200
-
-@app.route("/api/backtest", methods=["POST"])
-def run_backtest():
-    payload, code = run_strategy_payload(request.get_json(force=True))
-    return jsonify(payload), code
-
-@app.route("/api/history_run", methods=["POST"])
-def run_history():
-    payload, code = run_strategy_payload(request.get_json(force=True))
-    return jsonify(payload), code
-
-@app.route("/api/backtest/history")
-def backtest_history():
-    conn = get_db()
-    rows = conn.execute("SELECT * FROM backtest_runs ORDER BY started DESC LIMIT 20").fetchall()
-    conn.close()
+@app.route("/api/trades", methods=["GET"])
+def trades_get():
+    c = get_db(); rows = c.execute("SELECT * FROM trades ORDER BY id DESC").fetchall(); c.close()
     return jsonify([dict(r) for r in rows])
+
+@app.route("/api/trades/<int:tid>/close", methods=["POST"])
+def trades_close(tid):
+    d = request.get_json(force=True); px = float(d.get("exit_price"))
+    c = get_db(); r = c.execute("SELECT * FROM trades WHERE id=?", (tid,)).fetchone()
+    if r:
+        risk = abs(r["entry"] - r["stop"]) or 1
+        rr = ((px - r["entry"]) if r["direction"] == "long" else (r["entry"] - px)) / risk
+        c.execute("UPDATE trades SET status='closed', exit_price=?, result_r=? WHERE id=?", (px, round(rr, 2), tid))
+        c.commit()
+    c.close(); return jsonify({"ok": True})
+
+@app.route("/api/trades/<int:tid>", methods=["DELETE"])
+def trades_del(tid):
+    c = get_db(); c.execute("DELETE FROM trades WHERE id=?", (tid,)); c.commit(); c.close()
+    return jsonify({"ok": True})
+
+@app.route("/api/trades/clear", methods=["POST"])
+def trades_clear():
+    c = get_db(); c.execute("DELETE FROM trades"); c.commit(); c.close()
+    return jsonify({"ok": True})
 
 APP_HTML = r"""<!DOCTYPE html>
 <html lang="ru">
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>MOEX Terminal | History & Strategy</title>
+<title>MOEX Terminal · Тест1</title>
 <script src="https://cdn.plot.ly/plotly-2.35.2.min.js"></script>
 <style>
   :root{
-    --paper:#ffffff; --surface:#fbfbfa; --line:#c9c9c9; --grid:#ececec; --ink:#000000; --muted:#5a5a5a;
-    --chrome:#0b0b0d; --chrome2:#17171a; --chrome-line:#2c2c31; --chrome-ink:#f2f2f2;
-    --up:#1e9e3e; --dn:#e02020; --accent:#2f9e44; --accent-hi:#37b451; --info:#1f77b4; --warn:#c8860d;
-    --up-soft:#e5f6e9; --dn-soft:#fdeaea; --info-soft:#e8f1fb; --warn-soft:#fdf3e2;
+    --paper:#fff; --surface:#fbfbfa; --sunken:#f2f2ef; --line:#c9c9c9; --grid:#ececec;
+    --ink:#000; --muted:#5a5a5a; --chrome:#0b0b0d; --chrome2:#17171a; --chrome-line:#2c2c31; --chrome-ink:#f2f2f2;
+    --up:#1e9e3e; --dn:#e02020; --accent:#2f9e44; --accent-hi:#37b451; --info:#1f77b4; --warn:#c8860d; --violet:#6c4bd8;
+    --up-soft:#e5f6e9; --dn-soft:#fdeaea; --info-soft:#e8f1fb; --warn-soft:#fdf3e2; --violet-soft:#efeafc;
   }
   *{box-sizing:border-box}
   html,body{height:100%}
   body{margin:0;background:var(--paper);color:var(--ink);font-family:"Segoe UI",Arial,sans-serif;font-size:13px}
   ::-webkit-scrollbar{width:11px;height:11px}
-  ::-webkit-scrollbar-track{background:#f0f0ee;border-left:1px solid var(--line)}
-  ::-webkit-scrollbar-thumb{background:linear-gradient(180deg,#9a9a9a,#6f6f6f);border:2px solid #f0f0ee;border-radius:7px}
+  ::-webkit-scrollbar-track{background:var(--sunken);border-left:1px solid var(--line)}
+  ::-webkit-scrollbar-thumb{background:linear-gradient(180deg,#9a9a9a,#6f6f6f);border:2px solid var(--sunken);border-radius:7px}
   ::-webkit-scrollbar-thumb:hover{background:linear-gradient(180deg,var(--accent-hi),var(--accent))}
   nav{position:sticky;top:0;z-index:60;display:flex;gap:6px;align-items:center;padding:7px 10px;background:var(--chrome);border-bottom:1px solid #000}
   nav .brand{color:#fff;font-weight:700;letter-spacing:.5px;margin-right:10px;font-size:13px;white-space:nowrap}
@@ -631,6 +788,8 @@ APP_HTML = r"""<!DOCTYPE html>
   nav button:active{transform:translateY(1px)}
   nav button.active{background:var(--accent);border-color:var(--accent);color:#fff;font-weight:600}
   nav .spacer{flex:1}
+  nav .snd{padding:6px 10px}
+  nav .snd.off{color:#ff9d9d;border-color:#5a2b2b}
   nav .status{color:#9fd89f;font-size:12px;font-variant-numeric:tabular-nums;white-space:nowrap}
   nav .status.bad{color:#ff9d9d}
   header{display:flex;flex-wrap:wrap;gap:6px;align-items:center;padding:6px 10px;background:var(--chrome);border-bottom:1px solid #000}
@@ -640,42 +799,54 @@ APP_HTML = r"""<!DOCTYPE html>
   header label{color:#bdbdbd;font-size:12px;display:flex;gap:4px;align-items:center;cursor:pointer}
   header input[type=checkbox]{accent-color:var(--accent)}
   #info{margin-left:auto;color:#e8e8e8;font-size:12px;font-variant-numeric:tabular-nums}
+  .strip{display:flex;flex-wrap:wrap;gap:10px;align-items:center;padding:8px 10px;background:linear-gradient(90deg,#101014,#17171a 60%,#101014);border-bottom:1px solid #000}
+  .strip .grp{display:flex;align-items:center;gap:5px}
+  .strip .grp span{color:#9a9a9a;font-size:11px;white-space:nowrap}
+  .strip input,.strip select{width:74px;padding:4px 6px;font-size:11px}
+  .strip input[type=time]{width:88px}
+  .strip .go{background:var(--accent);border-color:var(--accent);color:#fff;font-weight:700;padding:6px 14px;cursor:pointer}
+  .strip .go:hover{background:var(--accent-hi)}
+  .strip .stop{background:#2a1618;border-color:#5a2b2b;color:#ff9d9d;cursor:pointer;padding:6px 12px}
+  .strip .tagname{color:#fff;font-weight:700;font-size:12px;padding:3px 9px;border:1px solid var(--accent);border-radius:11px;background:rgba(47,158,68,.16)}
   #chartWrap{position:relative;background:#fff}
-  #chart{width:100%;height:calc(100vh - 98px)}
+  #chart{width:100%;height:calc(100vh - 148px);min-height:380px}
   .cross{position:absolute;inset:0;width:100%;height:100%;pointer-events:none;z-index:5}
   .ch-badge{position:absolute;pointer-events:none;z-index:6;background:#000;color:#fff;font-size:11px;padding:2px 6px;border-radius:2px;white-space:nowrap;display:none;font-variant-numeric:tabular-nums}
-  .wrap{padding:14px;max-width:1340px;margin:0 auto}
+  .wrap{padding:14px;max-width:1360px;margin:0 auto}
   .card{background:var(--paper);border:1px solid var(--line);border-radius:7px;padding:14px;margin-bottom:14px;box-shadow:0 1px 2px rgba(0,0,0,.06)}
-  .card h3{margin:0 0 10px;font-size:14px;color:#000;border-left:3px solid var(--accent);padding-left:8px;display:flex;align-items:center;gap:8px}
+  .card h3{margin:0 0 10px;font-size:14px;border-left:3px solid var(--accent);padding-left:8px;display:flex;align-items:center;gap:8px;flex-wrap:wrap}
   .card h3 .tag{font-size:11px;font-weight:600;color:var(--muted);background:var(--surface);border:1px solid var(--line);border-radius:10px;padding:1px 8px}
-  form.row{display:flex;flex-wrap:wrap;gap:10px;align-items:end}
-  form.row div{display:flex;flex-direction:column;gap:3px}
-  form.row small{color:var(--muted)}
-  form.row select,form.row input,form.row button{background:#fff;color:#000;border:1px solid var(--line)}
-  button.run{background:var(--accent);border-color:var(--accent);color:#fff;font-weight:600;padding:7px 16px;cursor:pointer}
+  .row{display:flex;flex-wrap:wrap;gap:10px;align-items:end}
+  .row div{display:flex;flex-direction:column;gap:3px}
+  .row small{color:var(--muted)}
+  .row select,.row input,.row button{background:#fff;color:#000;border:1px solid var(--line)}
+  button.run{background:var(--accent);border-color:var(--accent);color:#fff;font-weight:700;padding:8px 18px;cursor:pointer}
   button.run:hover{background:var(--accent-hi)}
-  button.run:disabled{opacity:.55;cursor:progress}
+  button.run:disabled{opacity:.5;cursor:progress}
   button.ghost{background:#fff;color:#000;border:1px solid var(--line);cursor:pointer}
   button.ghost:hover{border-color:var(--accent);color:var(--accent)}
+  button.ghost.on{background:var(--accent);border-color:var(--accent);color:#fff}
   button.mini{padding:4px 9px;font-size:11px}
+  button.danger{background:#fff;color:var(--dn);border:1px solid var(--dn);cursor:pointer}
+  button.danger:hover{background:var(--dn-soft)}
   table{width:100%;border-collapse:collapse;font-size:12px;font-variant-numeric:tabular-nums}
   th,td{padding:6px;border-bottom:1px solid var(--grid);text-align:right;white-space:nowrap}
   th:first-child,td:first-child{text-align:left}
   th{color:var(--muted);font-weight:600;background:var(--surface);position:sticky;top:0;z-index:2}
-  tbody tr{cursor:pointer;transition:background .12s}
-  tbody tr:hover{background:var(--info-soft)}
-  tbody tr.sel{background:var(--up-soft);box-shadow:inset 3px 0 0 var(--accent)}
+  #h_trades tbody tr{cursor:pointer;transition:background .12s}
+  #h_trades tbody tr:hover{background:var(--info-soft)}
+  #h_trades tbody tr.sel{background:var(--up-soft);box-shadow:inset 3px 0 0 var(--accent)}
   .win{color:var(--up)} .loss{color:var(--dn)}
-  .stats{display:flex;flex-wrap:wrap;gap:16px;font-size:13px}
+  .stats{display:flex;flex-wrap:wrap;gap:12px;font-size:13px}
   .stats span{background:var(--surface);border:1px solid var(--line);border-radius:6px;padding:6px 10px}
-  .stats b{color:#000;font-size:15px}
-  .grid-params{display:grid;grid-template-columns:repeat(auto-fit,minmax(148px,1fr));gap:10px;margin-top:10px}
+  .stats b{font-size:15px}
+  .grid-params{display:grid;grid-template-columns:repeat(auto-fit,minmax(146px,1fr));gap:10px;margin-top:10px}
   .grid-params label{display:flex;flex-direction:column;gap:3px;font-size:12px;color:var(--muted)}
   .grid-params input,.grid-params select{background:#fff;color:#000;border:1px solid var(--line)}
   .toggleline{display:flex;gap:16px;flex-wrap:wrap;margin-top:10px;align-items:center}
-  .toggleline label{display:flex;gap:6px;align-items:center;font-size:12px;color:#000;cursor:pointer}
+  .toggleline label{display:flex;gap:6px;align-items:center;font-size:12px;cursor:pointer}
   .toggleline input[type=checkbox]{accent-color:var(--accent)}
-  .box{border:1px dashed var(--line);border-radius:6px;padding:10px;margin-top:10px;background:var(--surface);font-size:12px;color:var(--muted)}
+  .box{border:1px dashed var(--line);border-radius:6px;padding:10px;margin-top:10px;background:var(--surface);font-size:12px;color:var(--muted);white-space:pre-wrap;font-variant-numeric:tabular-nums}
   .box.err{border-color:var(--dn);background:var(--dn-soft);color:#8a1414}
   .box.ok{border-color:var(--up);background:var(--up-soft);color:#12602a}
   .box.warn{border-color:var(--warn);background:var(--warn-soft);color:#7a5106}
@@ -683,21 +854,32 @@ APP_HTML = r"""<!DOCTYPE html>
   .pill.on{background:var(--up-soft);color:var(--up);border:1px solid var(--up)}
   .pill.off{background:var(--dn-soft);color:var(--dn);border:1px solid var(--dn)}
   .pill.info{background:var(--info-soft);color:var(--info);border:1px solid var(--info)}
-  .note{font-size:11px;color:var(--muted);margin-top:6px;line-height:1.5}
+  .pill.warn{background:var(--warn-soft);color:var(--warn);border:1px solid var(--warn)}
+  .pill.violet{background:var(--violet-soft);color:var(--violet);border:1px solid var(--violet)}
+  .note{font-size:11px;color:var(--muted);margin-top:6px;line-height:1.55}
   .chartBox{position:relative;background:#fff;border:1px solid var(--line);border-radius:6px;overflow:hidden}
   #hchart{width:100%;height:64vh;min-height:420px}
-  #hEquity{width:100%;height:190px}
+  #hEquity{width:100%;height:180px}
   .chartbar{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:8px}
   .chartbar .grow{flex:1}
+  .tfbar{display:flex;gap:4px}
   .legend{display:flex;gap:14px;flex-wrap:wrap;font-size:11px;color:var(--muted);margin-top:8px}
-  .legend span{display:flex;gap:5px;align-items:center;background:none;border:none;padding:0}
+  .legend span{display:flex;gap:5px;align-items:center}
   .sw{width:10px;height:10px;border-radius:2px;display:inline-block}
-  .scroll{max-height:330px;overflow:auto;border:1px solid var(--line);border-radius:6px}
-  @media (max-width:720px){
-    nav{flex-wrap:wrap}
-    nav .status{width:100%;order:9}
-    #hchart{height:56vh;min-height:340px}
+  .scroll{max-height:340px;overflow:auto;border:1px solid var(--line);border-radius:6px}
+  .prog{height:9px;background:var(--sunken);border:1px solid var(--line);border-radius:5px;overflow:hidden;margin-top:8px}
+  .prog i{display:block;height:100%;width:0;background:linear-gradient(90deg,var(--accent),var(--info),var(--violet));transition:width .3s}
+  .poscard{display:flex;flex-wrap:wrap;gap:10px;margin-top:10px}
+  .poscard div{background:var(--surface);border:1px solid var(--line);border-radius:6px;padding:6px 10px;font-size:12px}
+  .poscard b{display:block;font-size:14px}
+  .empty{padding:40px 18px;text-align:center;color:var(--muted)}
+  .empty b{display:block;color:var(--ink);font-size:15px;margin-bottom:6px}
+  @media (max-width:760px){
+    nav{flex-wrap:wrap} nav .status{width:100%;order:9}
+    #chart{height:calc(100vh - 210px)}
+    #hchart{height:56vh;min-height:330px}
     .stats span{flex:1 1 44%}
+    .strip input,.strip select{width:64px}
   }
 </style>
 </head>
@@ -706,28 +888,37 @@ APP_HTML = r"""<!DOCTYPE html>
   <span class="brand">MOEX <em>TERMINAL</em></span>
   <button id="tabChart" class="active">График</button>
   <button id="tabHistory">История</button>
-  <button id="tabStrategy">Стратегия</button>
   <button id="tabTrades">Сделки</button>
   <span class="spacer"></span>
+  <button class="snd" id="sndBtn" title="Звуковые оповещения о сделках">🔔 Звук вкл</button>
   <span class="status" id="wsStatus">WS: …</span>
 </nav>
 
 <header id="chartControls">
   <select id="symbol"></select>
   <span id="tfs">
-    <button data-tf="60">1м</button>
-    <button data-tf="300" class="on">5м</button>
-    <button data-tf="3600">1ч</button>
-    <button data-tf="14400">4ч</button>
-    <button data-tf="86400">1д</button>
+    <button data-tf="60">1м</button><button data-tf="300" class="on">5м</button>
+    <button data-tf="3600">1ч</button><button data-tf="14400">4ч</button><button data-tf="86400">1д</button>
   </span>
-  <span>
-    <button id="typeBar" class="on">Bars</button>
-    <button id="typeCandle">Candles</button>
-  </span>
+  <span><button id="typeBar" class="on">Bars</button><button id="typeCandle">Candles</button></span>
   <label><input type="checkbox" id="auto" checked> auto</label>
   <span id="info"></span>
 </header>
+
+<div class="strip" id="agentStrip">
+  <span class="tagname">Стратегия Тест1</span>
+  <button class="go" id="agStart">▶ Запустить стратегию</button>
+  <button class="stop" id="agStop">■ Стоп</button>
+  <span class="pill off" id="agPill">остановлена</span>
+  <div class="grp"><span>объём×</span><input type="number" id="a_bar" step="0.1" value="2"></div>
+  <div class="grp"><span>закрытие%</span><input type="number" id="a_close" step="1" value="15"></div>
+  <div class="grp"><span>погл. доля</span><input type="number" id="a_eng" step="0.05" value="0.3"></div>
+  <div class="grp"><span>тест, баров</span><input type="number" id="a_retest" value="12"></div>
+  <div class="grp"><span>T1 R</span><input type="number" id="a_r1" step="0.5" value="2"></div>
+  <div class="grp"><span>T2 R</span><input type="number" id="a_r2" step="0.5" value="4"></div>
+  <div class="grp"><span>сессия</span><input type="time" id="a_from" value="07:20"><input type="time" id="a_to" value="22:00"></div>
+  <div class="grp"><span>обратный выход</span><input type="checkbox" id="a_rev" checked style="width:auto"></div>
+</div>
 
 <div id="chartWrap">
   <div id="chart"></div>
@@ -735,270 +926,202 @@ APP_HTML = r"""<!DOCTYPE html>
     <line id="chV" stroke="#000" stroke-width="1" stroke-dasharray="4,3" visibility="hidden"></line>
     <line id="chH" stroke="#000" stroke-width="1" stroke-dasharray="4,3" visibility="hidden"></line>
   </svg>
-  <div class="ch-badge" id="chPrice"></div>
-  <div class="ch-badge" id="chTime"></div>
+  <div class="ch-badge" id="chPrice"></div><div class="ch-badge" id="chTime"></div>
+</div>
+
+<div id="agentPanel" class="wrap" style="display:none;padding-top:10px">
+  <div class="card">
+    <h3>Онлайн-сделки <span class="tag" id="agSym">—</span></h3>
+    <div class="poscard" id="agPos"></div>
+    <div class="box" id="agLog">Стратегия остановлена.</div>
+  </div>
 </div>
 
 <div id="historyWrap" class="wrap" style="display:none">
   <div class="card">
-    <h3>История фьючерсов <span class="tag">2025 — 2026</span></h3>
-    <form class="row" id="hLoadForm">
-      <div><small>Контракт</small><select id="h_symbol"></select></div>
-      <div><small>Свой код</small><input type="text" id="h_custom" placeholder="напр. BRF7" size="8"></div>
-      <div><small>Таймфрейм</small>
-        <select id="h_tf"><option value="60">1м</option><option value="300">5м</option><option value="3600" selected>1ч</option><option value="14400">4ч</option><option value="86400">1д</option></select></div>
-      <div><small>Период</small>
-        <select id="h_preset">
-          <option value="2025">2025 полностью</option>
-          <option value="2026">2026 полностью</option>
-          <option value="both" selected>2025 + 2026</option>
-          <option value="q">Последние 3 мес</option>
-          <option value="custom">Свой диапазон</option>
-        </select></div>
-      <div><small>С даты</small><input type="date" id="h_from"></div>
-      <div><small>По дату</small><input type="date" id="h_to"></div>
-      <button type="submit" class="run" id="h_loadBtn">⬇ Загрузить историю</button>
-    </form>
-    <div class="toggleline">
-      <label><input type="checkbox" id="h_approx"> Δ оценка по свечам (приближение, не ордерфлоу)</label>
-      <label><input type="checkbox" id="h_showAll" checked> показывать все сделки на графике</label>
-      <label><input type="checkbox" id="h_zoomSel" checked> приближать к выбранной сделке</label>
+    <h3>RTS · вся история 2026 <span class="tag" id="h_range">—</span> <span class="tag" id="h_contracts">—</span></h3>
+    <div class="chartbar">
+      <span class="tfbar" id="h_tfs"></span>
+      <span class="pill info" id="h_bars">баров: 0</span>
+      <span class="pill warn" id="h_rolls">склеек: 0</span>
+      <span class="grow"></span>
+      <button class="ghost mini" data-zoom="all">Весь год</button>
+      <button class="ghost mini" data-zoom="90">3 мес</button>
+      <button class="ghost mini" data-zoom="30">1 мес</button>
+      <button class="ghost mini" id="h_reload">↻ Обновить данные</button>
     </div>
-    <div class="note">Свечи и объём — полная история контракта. Реальная дельта пишется сервером с момента запуска и накапливается в базу; за 2025–2026 её у брокера нет, поэтому панель дельты будет пустой либо включи оценку.</div>
-    <div class="box" id="h_status">Выбери контракт, ТФ и период → «Загрузить историю».</div>
+    <div class="toggleline">
+      <label><input type="checkbox" id="h_showRolls" checked> линии склейки контрактов</label>
+      <label><input type="checkbox" id="h_showAll" checked> все сделки на графике</label>
+      <label><input type="checkbox" id="h_zoomSel" checked> приближать к выбранной сделке</label>
+      <button class="ghost mini" id="h_csv">⬇ CSV сделок</button>
+    </div>
+    <div class="prog" id="h_progWrap"><i id="h_prog"></i></div>
+    <div class="box" id="h_status">Загружаю историю RTS за 2026 год…</div>
   </div>
 
   <div class="card">
-    <h3>График истории <span class="tag" id="h_chartTag">—</span></h3>
-    <div class="chartbar">
-      <span class="pill info" id="h_barsPill">баров: 0</span>
-      <span class="pill off" id="h_deltaPill">дельта: нет</span>
-      <span class="grow"></span>
-      <button class="ghost mini" id="h_zoomTrade">🔍 К выбранной сделке</button>
-      <button class="ghost mini" id="h_resetZoom">Сбросить масштаб</button>
-      <button class="ghost mini" id="h_csv">⬇ CSV сделок</button>
-    </div>
+    <h3>График истории <span class="tag" id="h_tag">—</span></h3>
     <div class="chartBox">
       <div id="hchart"></div>
       <svg class="cross" id="hcross">
         <line id="hchV" stroke="#000" stroke-width="1" stroke-dasharray="4,3" visibility="hidden"></line>
         <line id="hchH" stroke="#000" stroke-width="1" stroke-dasharray="4,3" visibility="hidden"></line>
       </svg>
-      <div class="ch-badge" id="hchPrice"></div>
-      <div class="ch-badge" id="hchTime"></div>
+      <div class="ch-badge" id="hchPrice"></div><div class="ch-badge" id="hchTime"></div>
+      <div class="empty" id="h_empty"><b>Идёт загрузка</b>Первый раз история качается с брокера, дальше она хранится локально и открывается мгновенно.</div>
     </div>
     <div class="legend">
       <span><i class="sw" style="background:#000"></i>бары / объём</span>
-      <span><i class="sw" style="background:var(--up)"></i>лонг-вход / прибыль / дельта+</span>
-      <span><i class="sw" style="background:var(--dn)"></i>шорт-вход / убыток / дельта−</span>
+      <span><i class="sw" style="background:var(--up)"></i>лонг / прибыль</span>
+      <span><i class="sw" style="background:var(--dn)"></i>шорт / убыток</span>
+      <span><i class="sw" style="background:var(--warn)"></i>склейка / стоп</span>
       <span><i class="sw" style="background:var(--info)"></i>выбранная сделка</span>
-      <span><i class="sw" style="background:var(--warn)"></i>стоп выбранной сделки</span>
     </div>
   </div>
 
   <div class="card">
-    <h3>Стратегия на истории <span class="tag" id="h_runTag">не запущена</span></h3>
-    <form class="row" id="hRunForm">
-      <div><small>Стратегия</small>
-        <select id="h_strategy">
-          <option value="breakout_volume" selected>№1 Перебой объёма</option>
-          <option value="delta_impulse">№2 Импульс дельты</option>
-        </select></div>
-      <button type="submit" class="run" id="h_runBtn">▶ Запустить стратегию</button>
-      <button type="button" class="ghost" id="h_clearBtn">Убрать сделки с графика</button>
-    </form>
+    <h3>Стратегия Тест1 на истории <span class="tag" id="h_runTag">не запущена</span></h3>
+    <div class="row">
+      <button class="run" id="h_run">▶ Запуск</button>
+      <button class="ghost" id="h_clear">Убрать сделки</button>
+      <span class="note" style="margin:0">Сигналы считаются на 5 минутках. ТФ графика можно менять — сделки останутся на своих местах.</span>
+    </div>
     <div class="grid-params">
-      <label>Множитель (объём / дельта)<input type="number" id="h_mult" step="0.1" value="2"></label>
-      <label>Окно среднего (баров)<input type="number" id="h_lookback" value="20"></label>
-      <label>R:R (тейк)<input type="number" id="h_rr" step="0.1" value="2"></label>
-      <label>Стоп<select id="h_stopmode"><option value="extreme">за экстремум сигнала</option><option value="fixed">фикс. пункты</option></select></label>
-      <label>Фикс. стоп (пункты)<input type="number" id="h_fixed" step="0.01" value="0"></label>
-      <label>Направление<select id="h_dir"><option value="both">оба</option><option value="long">только лонг</option><option value="short">только шорт</option></select></label>
-      <label>Макс. удержание (баров)<input type="number" id="h_hold" value="240"></label>
+      <label>Сессия с (МСК)<input type="time" id="p_from" value="07:20"></label>
+      <label>Сессия по (МСК)<input type="time" id="p_to" value="22:00"></label>
+      <label>Объём &gt; ср. 2 сессий ×<input type="number" id="p_sess" step="0.1" value="1"></label>
+      <label>Объём &gt; ср. 30 баров ×<input type="number" id="p_bar" step="0.1" value="2"></label>
+      <label>Размер бара &gt; ср. 30 ×<input type="number" id="p_range" step="0.1" value="1"></label>
+      <label>Закрытие в крайних, %<input type="number" id="p_close" step="1" value="15"></label>
+      <label>Поглощение, мин баров<input type="number" id="p_emin" value="1"></label>
+      <label>Поглощение, макс баров<input type="number" id="p_emax" value="4"></label>
+      <label>Объём поглощения, доля<input type="number" id="p_evol" step="0.05" value="0.3"></label>
+      <label>Узкий бар: диапазон &lt;<input type="number" id="p_nr" step="0.1" value="0.5"></label>
+      <label>Узкий бар: множитель ×<input type="number" id="p_nm" step="0.5" value="3"></label>
+      <label>Окно теста середины<input type="number" id="p_retest" value="12"></label>
+      <label>Отступ стопа, пункты<input type="number" id="p_buf" step="0.01" value="0"></label>
+      <label>Тейк 1 (R), 50%<input type="number" id="p_r1" step="0.5" value="2"></label>
+      <label>Тейк 2 (R), остаток<input type="number" id="p_r2" step="0.5" value="4"></label>
+      <label>Макс. удержание, баров<input type="number" id="p_hold" value="240"></label>
+      <label style="flex-direction:row;align-items:center;gap:6px;color:#000"><input type="checkbox" id="p_rev" checked> выход по обратному сигналу</label>
     </div>
-    <div class="toggleline">
-      <label><input type="checkbox" id="h_be"> брейк-ивен при +1R</label>
-      <label><input type="checkbox" id="h_sess"> только 10:00–18:45 МСК</label>
-      <label><input type="checkbox" id="h_dconf"> подтверждение дельтой</label>
-    </div>
-    <div class="box" id="h_runStatus">Загрузи историю и нажми «Запустить стратегию» — сделки появятся прямо на графике выше.</div>
+    <div class="box" id="h_runStatus">Нажми «Запуск» — стратегия пройдёт по всему 2026 году и покажет каждую сделку.</div>
     <div class="stats" id="h_stats" style="margin-top:12px"></div>
     <div id="hEquity" style="margin-top:12px"></div>
     <div class="scroll" style="margin-top:12px">
-      <table id="h_trades"><thead><tr><th>#</th><th>Вход</th><th>Напр.</th><th>Вход цена</th><th>Стоп</th><th>Тейк</th><th>Выход</th><th>Баров</th><th>R</th></tr></thead><tbody></tbody></table>
-    </div>
-    <div class="note">Клик по строке сделки — она подсвечивается на графике: вход, выход, линии стопа и тейка, зона сделки.</div>
-  </div>
-</div>
-
-<div id="strategyWrap" class="wrap" style="display:none">
-  <div class="card">
-    <h3>Бэктест на текущих инструментах</h3>
-    <form class="row" id="btForm">
-      <div><small>Стратегия</small>
-        <select id="b_strategy"><option value="breakout_volume">№1 Перебой объёма</option><option value="delta_impulse">№2 Импульс дельты</option></select></div>
-      <div><small>Инструмент</small><select id="b_symbol"></select></div>
-      <div><small>ТФ</small>
-        <select id="b_tf"><option value="60">1м</option><option value="300" selected>5м</option><option value="3600">1ч</option><option value="14400">4ч</option><option value="86400">1д</option></select></div>
-      <div><small>С даты</small><input type="date" id="b_from"></div>
-      <div><small>По дату</small><input type="date" id="b_to"></div>
-      <button type="submit" class="run">▶ Запустить</button>
-    </form>
-    <div class="grid-params">
-      <label>Множитель<input type="number" id="p_mult" step="0.1" value="2"></label>
-      <label>Окно (баров)<input type="number" id="p_lookback" value="20"></label>
-      <label>R:R<input type="number" id="p_rr" step="0.1" value="2"></label>
-      <label>Стоп<select id="p_stopmode"><option value="extreme">за экстремум</option><option value="fixed">фикс. пункты</option></select></label>
-      <label>Фикс. стоп<input type="number" id="p_fixed" step="0.01" value="0"></label>
-      <label>Направление<select id="p_dir"><option value="both">оба</option><option value="long">лонг</option><option value="short">шорт</option></select></label>
-    </div>
-    <div class="toggleline">
-      <label><input type="checkbox" id="p_be"> брейк-ивен +1R</label>
-      <label><input type="checkbox" id="p_sess"> сессия 10:00–18:45</label>
-      <label><input type="checkbox" id="p_delta"> подтверждение дельтой</label>
-    </div>
-    <div class="box" id="bt_status">Готов к запуску.</div>
-  </div>
-
-  <div class="card">
-    <h3>Онлайн-режим агента</h3>
-    <div class="toggleline">
-      <button class="run" id="onlineStart">▶ Запустить онлайн</button>
-      <button class="ghost" id="onlineStop">■ Остановить</button>
-      <span class="pill off" id="onlinePill">остановлен</span>
-    </div>
-    <div class="box" id="onlineStatus">Агент не запущен. Нажми «Запустить онлайн» — вход, стоп и тейк появятся на вкладке «График».</div>
-  </div>
-
-  <div class="card" id="btResultCard" style="display:none">
-    <h3>Результаты бэктеста</h3>
-    <div class="stats" id="bt_stats"></div>
-    <div style="margin-top:10px"><button class="run" onclick="showOnChart()">Показать сделки на графике</button></div>
-    <div class="scroll" style="margin-top:12px">
-      <table id="btTradesTable"><thead><tr><th>Вход</th><th>Напр.</th><th>Вход цена</th><th>Стоп</th><th>Тейк</th><th>Выход</th><th>R</th></tr></thead><tbody></tbody></table>
-    </div>
-  </div>
-
-  <div class="card">
-    <h3>История запусков</h3>
-    <div class="scroll">
-      <table id="btHistory"><thead><tr><th>Дата</th><th>Стратегия</th><th>Инстр.</th><th>ТФ</th><th>Период</th><th>Сделок</th><th>Winrate</th><th>PF</th><th>ΣR</th></tr></thead><tbody></tbody></table>
+      <table id="h_trades"><thead><tr><th>#</th><th>Вход</th><th>Напр.</th><th>Цена</th><th>Стоп</th><th>T1</th><th>T2</th><th>Выход</th><th>Баров</th><th>R</th></tr></thead><tbody></tbody></table>
     </div>
   </div>
 </div>
 
 <div id="tradesWrap" class="wrap" style="display:none">
-  <div class="card"><h3>Статистика журнала</h3><div class="stats" id="stats"></div></div>
-  <div class="card"><h3>Журнал сделок</h3>
-    <div class="scroll" style="max-height:460px">
-      <table id="tradesTable"><thead><tr><th>Дата</th><th>Инстр.</th><th>Напр.</th><th>Вход</th><th>Стоп</th><th>Тейк</th><th>Лоты</th><th>R:R</th><th>Риск ₽</th><th>Результат</th><th></th></tr></thead><tbody></tbody></table>
+  <div class="card"><h3>Статистика <span class="tag">онлайн-сделки стратегии Тест1</span></h3><div class="stats" id="j_stats"></div></div>
+  <div class="card">
+    <h3>Журнал сделок</h3>
+    <div class="chartbar">
+      <input type="text" id="j_search" placeholder="поиск по инструменту / заметке" style="background:#fff;color:#000;border:1px solid var(--line);min-width:220px">
+      <select id="j_filter" style="background:#fff;color:#000;border:1px solid var(--line)">
+        <option value="all">все</option><option value="open">открытые</option><option value="closed">закрытые</option>
+        <option value="long">лонги</option><option value="short">шорты</option>
+      </select>
+      <select id="j_sort" style="background:#fff;color:#000;border:1px solid var(--line)">
+        <option value="new">сначала новые</option><option value="old">сначала старые</option>
+        <option value="r">по результату R</option>
+      </select>
+      <span class="grow"></span>
+      <button class="danger mini" id="j_clear">Очистить журнал</button>
+    </div>
+    <div class="scroll" style="max-height:520px">
+      <table id="j_table"><thead><tr><th>Дата</th><th>Инстр.</th><th>Напр.</th><th>Вход</th><th>Стоп</th><th>Тейк</th><th>Выход</th><th>R</th><th>Статус</th><th>Заметка</th><th></th></tr></thead><tbody></tbody></table>
     </div>
   </div>
 </div>
 
 <script>
-let SYMBOLS=[], HIST={};
-const TF_NAMES={60:"1м",300:"5м",3600:"1ч",14400:"4ч",86400:"1д"};
-const UP="#1e9e3e", DN="#e02020", INK="#000000", ACCENT="#2f9e44", INFO="#1f77b4", WARN="#c8860d";
-let curSymbol="RIH7", curTf=300, curType="ohlc", curTab="chart";
-let backtestTrades=[], backtestMeta=null;
-let chartData=[], chartLabels=[], chartDelta=[];
-let online={running:false,timer:null,position:null,marks:[]};
-let rangeLock=false, mainAttached=false, histAttached=false;
-const H={loaded:false,sym:"",tf:3600,from:"",to:"",data:[],labels:[],delta:[],deltaReal:0,
-         trades:[],stats:null,selected:-1,strategy:"",running:false};
+const $=id=>document.getElementById(id);
+const UP="#1e9e3e",DN="#e02020",INK="#000",ACCENT="#2f9e44",INFO="#1f77b4",WARN="#c8860d",VIOLET="#6c4bd8";
+const TFN={60:"1м",300:"5м",3600:"1ч",14400:"4ч",86400:"1д"};
+let AGGN={300:"5м",900:"15м",1800:"30м",3600:"1ч",14400:"4ч",86400:"1д"},AGGT=[300,900,1800,3600,14400,86400];
+let SYMBOLS=[],curSymbol="RIH7",curTf=300,curType="ohlc",curTab="chart";
+let chartData=[],chartLabels=[],chartDelta=[],agentMarks=[],agentPos=null;
+let mainAttached=false,histAttached=false,rangeLock=false;
+let sound=true,audioCtx=null,lastOpened=0,lastClosed=0;
+const H={ready:false,base:[],rolls:[],contracts:[],tf:3600,data:[],labels:[],delta:[],
+         trades:[],stats:null,selected:-1,from:"",to:"",poll:null};
 
-const sel=document.getElementById("symbol"), bsel=document.getElementById("b_symbol"), hsel=document.getElementById("h_symbol");
-sel.onchange=()=>{curSymbol=sel.value;loadChart();};
-(function(){const n=new Date(),p=new Date(n.getTime()-180*86400000);
- document.getElementById("b_to").value=n.toISOString().slice(0,10);
- document.getElementById("b_from").value=p.toISOString().slice(0,10);})();
-
-function setFocus(){fetch("/api/focus",{method:"POST",headers:{"Content-Type":"application/json"},
-  body:JSON.stringify({symbol:curSymbol,tf:curTf})}).catch(()=>{});}
-function setTf(tf){document.querySelectorAll("#tfs button").forEach(x=>x.classList.toggle("on",+x.dataset.tf===tf));}
-document.querySelectorAll("#tfs button").forEach(b=>b.onclick=()=>{setTf(+b.dataset.tf);curTf=+b.dataset.tf;loadChart();});
-document.getElementById("typeBar").onclick=()=>setType("ohlc");
-document.getElementById("typeCandle").onclick=()=>setType("candlestick");
-function setType(t){curType=t;
- document.getElementById("typeBar").classList.toggle("on",t==="ohlc");
- document.getElementById("typeCandle").classList.toggle("on",t==="candlestick");
- loadChart(); if(H.loaded)renderHistory();}
-
-function switchTab(t){curTab=t;
- const map={chart:"Chart",history:"History",strategy:"Strategy",trades:"Trades"};
- Object.keys(map).forEach(k=>document.getElementById("tab"+map[k]).classList.toggle("active",t===k));
- document.getElementById("chartWrap").style.display=t==="chart"?"":"none";
- document.getElementById("chartControls").style.display=t==="chart"?"":"none";
- document.getElementById("historyWrap").style.display=t==="history"?"":"none";
- document.getElementById("strategyWrap").style.display=t==="strategy"?"":"none";
- document.getElementById("tradesWrap").style.display=t==="trades"?"":"none";
- hideMain(); hideHist();
- if(t==="chart")loadChart();
- if(t==="history"){ if(!H.loaded) loadHistory(true); else {renderHistory(); if(H.trades.length)renderEquity();} }
- if(t==="trades")loadTrades();
- if(t==="strategy")loadBtHistory();}
-document.getElementById("tabChart").onclick=()=>switchTab("chart");
-document.getElementById("tabHistory").onclick=()=>switchTab("history");
-document.getElementById("tabStrategy").onclick=()=>switchTab("strategy");
-document.getElementById("tabTrades").onclick=()=>switchTab("trades");
-function showOnChart(){if(backtestMeta){curSymbol=backtestMeta.symbol;sel.value=curSymbol;curTf=backtestMeta.tf;setTf(curTf);}switchTab("chart");}
+function beep(kind){
+  if(!sound)return;
+  try{
+    if(!audioCtx)audioCtx=new (window.AudioContext||window.webkitAudioContext)();
+    const t=audioCtx.currentTime,o=audioCtx.createOscillator(),g=audioCtx.createGain();
+    o.connect(g);g.connect(audioCtx.destination);
+    o.type="triangle";
+    const f=kind==="open"?520:kind==="win"?740:300;
+    o.frequency.setValueAtTime(f,t);
+    o.frequency.exponentialRampToValueAtTime(kind==="win"?1180:kind==="open"?880:180,t+0.16);
+    g.gain.setValueAtTime(0.0001,t);
+    g.gain.exponentialRampToValueAtTime(0.16,t+0.02);
+    g.gain.exponentialRampToValueAtTime(0.0001,t+0.3);
+    o.start(t);o.stop(t+0.32);
+  }catch(e){}
+}
+$("sndBtn").onclick=()=>{sound=!sound;
+  $("sndBtn").textContent=sound?"🔔 Звук вкл":"🔇 Звук выкл";
+  $("sndBtn").classList.toggle("off",!sound);
+  if(sound)beep("open");};
 
 function p2(n){return n<10?"0"+n:n;}
 function fmtTs(ts,tf){const d=new Date(ts*1000);
- const dd=p2(d.getDate()),mm=p2(d.getMonth()+1),yy=String(d.getFullYear()).slice(2);
- const hh=p2(d.getHours()),mi=p2(d.getMinutes());
- if(tf===86400)return dd+"."+mm+"."+yy;
- if(tf===14400||tf===3600)return dd+"."+mm+" "+hh+":00";
+ const dd=p2(d.getDate()),mm=p2(d.getMonth()+1),yy=String(d.getFullYear()).slice(2),hh=p2(d.getHours()),mi=p2(d.getMinutes());
+ if(tf>=86400)return dd+"."+mm+"."+yy;
+ if(tf>=3600)return dd+"."+mm+" "+hh+":00";
  return dd+"."+mm+" "+hh+":"+mi;}
 function shortLabel(ts,tf){const d=new Date(ts*1000);
- const dd=p2(d.getDate()),mm=p2(d.getMonth()+1),yy=String(d.getFullYear()).slice(2);
- const hh=p2(d.getHours()),mi=p2(d.getMinutes());
- if(tf===86400)return dd+"."+mm+"."+yy;
- if(tf===14400||tf===3600)return dd+"."+mm+" "+hh+":00";
- return hh+":"+mi;}
-function fmtNum(v){if(v===null||v===undefined||isNaN(v))return "—";
- return Math.abs(v)>=1000? v.toLocaleString("ru-RU",{maximumFractionDigits:0}) : (+v).toFixed(Math.abs(v)<10?3:2);}
+ if(tf>=86400)return p2(d.getDate())+"."+p2(d.getMonth()+1)+"."+String(d.getFullYear()).slice(2);
+ if(tf>=3600)return p2(d.getDate())+"."+p2(d.getMonth()+1)+" "+p2(d.getHours())+":00";
+ return p2(d.getHours())+":"+p2(d.getMinutes());}
+function fmtNum(v){if(v==null||isNaN(v))return "—";
+ return Math.abs(v)>=1000?v.toLocaleString("ru-RU",{maximumFractionDigits:0}):(+v).toFixed(Math.abs(v)<10?3:2);}
+function setBox(id,t,k){const e=$(id);e.className="box"+(k?" "+k:"");e.textContent=t;}
+function bucket(t,tf){return tf>=86400?Math.floor((t+10800)/86400)*86400-10800:Math.floor(t/tf)*tf;}
 
-function buildTicks(data,tf,i0,i1,width){
- const maxT=Math.max(4,Math.floor(width/85)); const cand=[]; let prev=null;
+function aggregate(bars,tf){
+ if(tf===300)return bars;
+ const m=new Map();
+ for(const b of bars){const k=bucket(b.time,tf),c=m.get(k);
+  if(!c)m.set(k,{time:k,open:b.open,high:b.high,low:b.low,close:b.close,volume:b.volume});
+  else{c.high=Math.max(c.high,b.high);c.low=Math.min(c.low,b.low);c.close=b.close;c.volume+=b.volume;}}
+ return [...m.keys()].sort((a,b)=>a-b).map(k=>m.get(k));}
+
+function buildTicks(data,tf,i0,i1,w){
+ const maxT=Math.max(4,Math.floor(w/85)),cand=[];let prev=null;
  for(let i=i0;i<=i1;i++){
-  const d=new Date(data[i].time*1000);
-  const key=d.getFullYear()+"-"+d.getMonth()+"-"+d.getDate();
-  const newDay=key!==prev; prev=key;
-  const hh=d.getHours(),mi=d.getMinutes();
-  if(tf===86400){ if(newDay&&d.getDate()===1)cand.push({i,t:(d.getMonth()+1)+"."+String(d.getFullYear()).slice(2)}); }
-  else if(tf===3600||tf===14400){
-    if(newDay)cand.push({i,t:p2(d.getDate())+"."+p2(d.getMonth()+1)});
-    else if(hh%6===0)cand.push({i,t:p2(hh)+":00"});
-  }else{
-    if(newDay)cand.push({i,t:p2(d.getDate())+"."+p2(d.getMonth()+1)});
-    else if(mi===0)cand.push({i,t:p2(hh)+":00"});}
- }
- if(cand.length<3){cand.length=0;
-  const step=Math.max(1,Math.ceil((i1-i0+1)/6));
-  for(let i=i0;i<=i1;i+=step)cand.push({i,t:shortLabel(data[i].time,tf)});}
+  const d=new Date(data[i].time*1000),key=d.getFullYear()+"-"+d.getMonth()+"-"+d.getDate();
+  const nd=key!==prev;prev=key;const hh=d.getHours(),mi=d.getMinutes();
+  if(tf>=86400){if(nd&&d.getDate()===1)cand.push({i,t:(d.getMonth()+1)+"."+String(d.getFullYear()).slice(2)});}
+  else if(tf>=3600){if(nd)cand.push({i,t:p2(d.getDate())+"."+p2(d.getMonth()+1)});else if(hh%6===0)cand.push({i,t:p2(hh)+":00"});}
+  else{if(nd)cand.push({i,t:p2(d.getDate())+"."+p2(d.getMonth()+1)});else if(mi===0)cand.push({i,t:p2(hh)+":00"});}}
+ if(cand.length<3){cand.length=0;const s=Math.max(1,Math.ceil((i1-i0+1)/6));
+  for(let i=i0;i<=i1;i+=s)cand.push({i,t:shortLabel(data[i].time,tf)});}
  let out=cand;
  if(out.length>maxT){const s=Math.ceil(out.length/maxT);out=out.filter((_,k)=>k%s===0);}
  return{vals:out.map(c=>c.i),texts:out.map(c=>c.t)};}
 
 function yRanges(data,delta,i0,i1){
- let pmin=Infinity,pmax=-Infinity,vmax=0,dmax=0;
- for(let i=i0;i<=i1;i++){const c=data[i];
-  pmin=Math.min(pmin,c.low);pmax=Math.max(pmax,c.high);vmax=Math.max(vmax,c.volume);
-  const d=delta[i];if(d!==null&&d!==undefined)dmax=Math.max(dmax,Math.abs(d));}
- if(!isFinite(pmin)){pmin=0;pmax=1;}
- const pad=(pmax-pmin)*0.06||1;
- return{price:[pmin-pad,pmax+pad],vol:[0,(vmax||1)*1.15],delta:[-(dmax||1)*1.15,(dmax||1)*1.15]};}
+ let pn=Infinity,px=-Infinity,vm=0,dm=0;
+ for(let i=i0;i<=i1;i++){const c=data[i];pn=Math.min(pn,c.low);px=Math.max(px,c.high);vm=Math.max(vm,c.volume);
+  const d=delta[i];if(d!=null)dm=Math.max(dm,Math.abs(d));}
+ if(!isFinite(pn)){pn=0;px=1;}
+ const pad=(px-pn)*0.06||1;
+ return{price:[pn-pad,px+pad],vol:[0,(vm||1)*1.15],delta:[-(dm||1)*1.15,(dm||1)*1.15]};}
 
 function baseTraces(data,labels,delta,type,name){
- return [
+ return[
   {x:labels,open:data.map(c=>c.open),high:data.map(c=>c.high),low:data.map(c=>c.low),close:data.map(c=>c.close),
-   type:type,increasing:{line:{color:INK,width:1}},decreasing:{line:{color:INK,width:1}},
-   xaxis:"x",yaxis:"y",name:name,hoverinfo:"skip"},
+   type:type,increasing:{line:{color:INK,width:1}},decreasing:{line:{color:INK,width:1}},xaxis:"x",yaxis:"y",name:name,hoverinfo:"skip"},
   {x:labels,y:data.map(c=>c.volume),type:"bar",marker:{color:"#111"},xaxis:"x",yaxis:"y2",name:"Volume",hoverinfo:"skip"},
-  {x:labels,y:delta,type:"bar",marker:{color:delta.map(v=>(v===null||v===undefined)?"#ddd":(v>=0?UP:DN))},
-   xaxis:"x",yaxis:"y3",name:"Delta",hoverinfo:"skip"}];}
+  {x:labels,y:delta,type:"bar",marker:{color:delta.map(v=>v==null?"#ddd":(v>=0?UP:DN))},xaxis:"x",yaxis:"y3",name:"Delta",hoverinfo:"skip"}];}
 
 function baseDecor(data,labels,delta,title){
  const shapes=[],annotations=[];
@@ -1008,9 +1131,9 @@ function baseDecor(data,labels,delta,title){
  annotations.push({xref:"paper",yref:"paper",x:0.004,y:0.172,xanchor:"left",yanchor:"top",text:"Total Delta_1",showarrow:false,font:{size:11,color:INK}});
  const last=data[data.length-1],ld=delta[delta.length-1];
  annotations.push({xref:"paper",yref:"paper",x:0.004,y:0.995,xanchor:"left",yanchor:"top",text:title,showarrow:false,font:{size:11,color:INK}});
- annotations.push({xref:"paper",x:1.0,xanchor:"left",yref:"y",y:last.close,text:fmtNum(last.close),showarrow:false,bgcolor:"#9e9e9e",font:{size:11,color:INK},borderpad:3});
- annotations.push({xref:"paper",x:1.0,xanchor:"left",yref:"y2",y:last.volume,text:fmtNum(last.volume),showarrow:false,bgcolor:INK,font:{size:10,color:"#fff"},borderpad:3});
- annotations.push({xref:"paper",x:1.0,xanchor:"left",yref:"y3",y:(ld==null?0:ld),text:fmtNum(ld),showarrow:false,bgcolor:(ld==null?"#9e9e9e":(ld>=0?UP:DN)),font:{size:10,color:"#fff"},borderpad:3});
+ annotations.push({xref:"paper",x:1,xanchor:"left",yref:"y",y:last.close,text:fmtNum(last.close),showarrow:false,bgcolor:"#9e9e9e",font:{size:11,color:INK},borderpad:3});
+ annotations.push({xref:"paper",x:1,xanchor:"left",yref:"y2",y:last.volume,text:fmtNum(last.volume),showarrow:false,bgcolor:INK,font:{size:10,color:"#fff"},borderpad:3});
+ annotations.push({xref:"paper",x:1,xanchor:"left",yref:"y3",y:(ld==null?0:ld),text:fmtNum(ld),showarrow:false,bgcolor:(ld==null?"#9e9e9e":(ld>=0?UP:DN)),font:{size:10,color:"#fff"},borderpad:3});
  return{shapes,annotations};}
 
 function baseLayout(yr,tk,shapes,annotations,keep){
@@ -1019,92 +1142,102 @@ function baseLayout(yr,tk,shapes,annotations,keep){
   xaxis:{type:"category",anchor:"y3",tickangle:0,gridcolor:"#ececec",tickfont:{size:10,color:INK},
    rangeslider:{visible:false},showspikes:false,linecolor:INK,ticks:"outside",tickcolor:INK,
    tickmode:"array",tickvals:tk.vals,ticktext:tk.texts,range:keep||undefined},
-  yaxis:{domain:[0.42,1],anchor:"x",side:"right",gridcolor:"#ececec",tickfont:{size:11,color:INK},
-   zeroline:false,showspikes:false,linecolor:INK,ticks:"outside",tickcolor:INK,range:yr.price},
-  yaxis2:{domain:[0.24,0.38],anchor:"x",side:"right",gridcolor:"#ececec",tickfont:{size:9,color:INK},
-   zeroline:false,showspikes:false,linecolor:INK,ticks:"outside",tickcolor:INK,range:yr.vol},
-  yaxis3:{domain:[0,0.18],anchor:"x",side:"right",gridcolor:"#ececec",tickfont:{size:9,color:INK},
-   zeroline:false,showspikes:false,linecolor:INK,ticks:"outside",tickcolor:INK,range:yr.delta},
-  shapes:shapes,annotations:annotations};}
+  yaxis:{domain:[0.42,1],anchor:"x",side:"right",gridcolor:"#ececec",tickfont:{size:11,color:INK},zeroline:false,showspikes:false,linecolor:INK,ticks:"outside",tickcolor:INK,range:yr.price},
+  yaxis2:{domain:[0.24,0.38],anchor:"x",side:"right",gridcolor:"#ececec",tickfont:{size:9,color:INK},zeroline:false,showspikes:false,linecolor:INK,ticks:"outside",tickcolor:INK,range:yr.vol},
+  yaxis3:{domain:[0,0.18],anchor:"x",side:"right",gridcolor:"#ececec",tickfont:{size:9,color:INK},zeroline:false,showspikes:false,linecolor:INK,ticks:"outside",tickcolor:INK,range:yr.delta},
+  shapes,annotations};}
 
-function marksTraces(list,labels,data,prefix){
- const idx={}; data.forEach((c,i)=>{idx[c.time]=i;});
+function marksTraces(list,labels,data,tf,prefix){
+ const idx={};data.forEach((c,i)=>{idx[c.time]=i;});
+ const at=t=>idx[bucket(t,tf)];
  const out=[];
- const L=list.filter(t=>t.direction==="long"&&idx[t.entry_time]!==undefined);
- const S=list.filter(t=>t.direction==="short"&&idx[t.entry_time]!==undefined);
- if(L.length)out.push({type:"scatter",mode:"markers",x:L.map(t=>labels[idx[t.entry_time]]),y:L.map(t=>t.entry),
+ const L=list.filter(t=>t.direction==="long"&&at(t.entry_time)!==undefined);
+ const S=list.filter(t=>t.direction==="short"&&at(t.entry_time)!==undefined);
+ if(L.length)out.push({type:"scatter",mode:"markers",x:L.map(t=>labels[at(t.entry_time)]),y:L.map(t=>t.entry),
   marker:{symbol:"triangle-up",size:12,color:UP,line:{color:INK,width:1}},name:prefix+" лонг",hoverinfo:"text",
-  text:L.map(t=>"Лонг "+fmtNum(t.entry)+"<br>стоп "+fmtNum(t.stop)+" / тейк "+fmtNum(t.target)+"<br>"+(t.note||""))});
- if(S.length)out.push({type:"scatter",mode:"markers",x:S.map(t=>labels[idx[t.entry_time]]),y:S.map(t=>t.entry),
+  text:L.map(t=>"Лонг "+fmtNum(t.entry)+"<br>стоп "+fmtNum(t.stop)+"<br>"+(t.note||""))});
+ if(S.length)out.push({type:"scatter",mode:"markers",x:S.map(t=>labels[at(t.entry_time)]),y:S.map(t=>t.entry),
   marker:{symbol:"triangle-down",size:12,color:DN,line:{color:INK,width:1}},name:prefix+" шорт",hoverinfo:"text",
-  text:S.map(t=>"Шорт "+fmtNum(t.entry)+"<br>стоп "+fmtNum(t.stop)+" / тейк "+fmtNum(t.target)+"<br>"+(t.note||""))});
- const E=list.filter(t=>t.exit_time&&idx[t.exit_time]!==undefined);
- if(E.length)out.push({type:"scatter",mode:"markers",x:E.map(t=>labels[idx[t.exit_time]]),y:E.map(t=>t.exit_price),
+  text:S.map(t=>"Шорт "+fmtNum(t.entry)+"<br>стоп "+fmtNum(t.stop)+"<br>"+(t.note||""))});
+ const E=list.filter(t=>t.exit_time&&at(t.exit_time)!==undefined);
+ if(E.length)out.push({type:"scatter",mode:"markers",x:E.map(t=>labels[at(t.exit_time)]),y:E.map(t=>t.exit_price),
   marker:{symbol:"x",size:10,color:E.map(t=>t.result_r>0?UP:DN),line:{color:INK,width:1}},name:"Выход",hoverinfo:"text",
   text:E.map(t=>"Выход "+fmtNum(t.exit_price)+" ("+(t.result_r>0?"+":"")+t.result_r+"R)")});
  return out;}
 
-function attachCross(chartId,vId,hId,priceId,timeId,getLabels){
- const gd=document.getElementById(chartId),v=document.getElementById(vId),h=document.getElementById(hId),
-  pb=document.getElementById(priceId),tb=document.getElementById(timeId);
+function attachCross(cid,vid,hid,pid,tid,getLabels){
+ const gd=$(cid),v=$(vid),h=$(hid),pb=$(pid),tb=$(tid);
  function hide(){v.setAttribute("visibility","hidden");h.setAttribute("visibility","hidden");pb.style.display="none";tb.style.display="none";}
  gd.addEventListener("mousemove",e=>{
   const fl=gd._fullLayout;if(!fl){hide();return;}
   const r=gd.getBoundingClientRect(),px=e.clientX-r.left,py=e.clientY-r.top;
-  const L=fl.margin.l,T=fl.margin.t,W=fl.width,Hh=fl.height,Rm=fl.margin.r,B=fl.margin.b;
-  if(px<L||px>W-Rm||py<T||py>Hh-B){hide();return;}
+  const L=fl.margin.l,T=fl.margin.t,W=fl.width,Hh=fl.height,R=fl.margin.r,B=fl.margin.b;
+  if(px<L||px>W-R||py<T||py>Hh-B){hide();return;}
   v.setAttribute("x1",px);v.setAttribute("x2",px);v.setAttribute("y1",T);v.setAttribute("y2",Hh-B);
-  h.setAttribute("y1",py);h.setAttribute("y2",py);h.setAttribute("x1",L);h.setAttribute("x2",W-Rm);
+  h.setAttribute("y1",py);h.setAttribute("y2",py);h.setAttribute("x1",L);h.setAttribute("x2",W-R);
   v.setAttribute("visibility","visible");h.setAttribute("visibility","visible");
-  const ph=Hh-T-B,frac=1-(py-T)/ph;
-  let ax=fl.yaxis; if(frac<0.42&&frac>=0.24)ax=fl.yaxis2; else if(frac<0.24)ax=fl.yaxis3;
-  pb.textContent=fmtNum(ax.p2c(py-T));
-  pb.style.display="block";pb.style.left=(W-Rm+4)+"px";pb.style.top=(py-10)+"px";
-  const labs=getLabels();
-  const xi=Math.max(0,Math.min(labs.length-1,Math.round(fl.xaxis.p2c(px-L))));
-  tb.textContent=labs[xi]||"";
-  tb.style.display="block";tb.style.left=Math.max(L,Math.min(W-Rm-95,px-47))+"px";tb.style.top=(Hh-B+4)+"px";});
- gd.addEventListener("mouseleave",hide);
- return hide;}
+  const ph=Hh-T-B,fr=1-(py-T)/ph;
+  let ax=fl.yaxis;if(fr<0.42&&fr>=0.24)ax=fl.yaxis2;else if(fr<0.24)ax=fl.yaxis3;
+  pb.textContent=fmtNum(ax.p2c(py-T));pb.style.display="block";pb.style.left=(W-R+4)+"px";pb.style.top=(py-10)+"px";
+  const labs=getLabels(),xi=Math.max(0,Math.min(labs.length-1,Math.round(fl.xaxis.p2c(px-L))));
+  tb.textContent=labs[xi]||"";tb.style.display="block";
+  tb.style.left=Math.max(L,Math.min(W-R-95,px-47))+"px";tb.style.top=(Hh-B+4)+"px";});
+ gd.addEventListener("mouseleave",hide);return hide;}
 const hideMain=attachCross("chart","chV","chH","chPrice","chTime",()=>chartLabels);
 const hideHist=attachCross("hchart","hchV","hchH","hchPrice","hchTime",()=>H.labels);
 
-function visRange(id){const gd=document.getElementById(id),fl=gd&&gd._fullLayout;
- if(fl&&fl.xaxis&&Array.isArray(fl.xaxis.range))return fl.xaxis.range;return null;}
-function idxRange(range,n){if(!range)return[0,n-1];
- let a=Math.floor(range[0]),b=Math.ceil(range[1]);
- a=Math.max(0,Math.min(n-1,a));b=Math.max(a,Math.min(n-1,b));return[a,b];}
-function plotW(id){const gd=document.getElementById(id),fl=gd&&gd._fullLayout;
- if(fl)return fl.width-fl.margin.l-fl.margin.r;return (gd.clientWidth||1200)-90;}
+function visRange(id){const gd=$(id),fl=gd&&gd._fullLayout;
+ return (fl&&fl.xaxis&&Array.isArray(fl.xaxis.range))?fl.xaxis.range:null;}
+function idxRange(r,n){if(!r)return[0,n-1];
+ const a=Math.max(0,Math.min(n-1,Math.floor(r[0]))),b=Math.max(a,Math.min(n-1,Math.ceil(r[1])));return[a,b];}
+function plotW(id){const gd=$(id),fl=gd&&gd._fullLayout;
+ return fl?fl.width-fl.margin.l-fl.margin.r:(gd.clientWidth||1200)-90;}
+
+function switchTab(t){curTab=t;
+ ["Chart","History","Trades"].forEach(k=>$("tab"+k).classList.toggle("active",t===k.toLowerCase()));
+ $("chartWrap").style.display=t==="chart"?"":"none";
+ $("chartControls").style.display=t==="chart"?"":"none";
+ $("agentStrip").style.display=t==="chart"?"":"none";
+ $("agentPanel").style.display=t==="chart"?"":"none";
+ $("historyWrap").style.display=t==="history"?"":"none";
+ $("tradesWrap").style.display=t==="trades"?"":"none";
+ hideMain();hideHist();
+ if(t==="chart")loadChart();
+ if(t==="history")startHistory();
+ if(t==="trades")loadJournal();}
+$("tabChart").onclick=()=>switchTab("chart");
+$("tabHistory").onclick=()=>switchTab("history");
+$("tabTrades").onclick=()=>switchTab("trades");
+
+function setTf(tf){document.querySelectorAll("#tfs button").forEach(x=>x.classList.toggle("on",+x.dataset.tf===tf));}
+document.querySelectorAll("#tfs button").forEach(b=>b.onclick=()=>{setTf(+b.dataset.tf);curTf=+b.dataset.tf;loadChart();});
+$("typeBar").onclick=()=>setType("ohlc");$("typeCandle").onclick=()=>setType("candlestick");
+function setType(t){curType=t;$("typeBar").classList.toggle("on",t==="ohlc");$("typeCandle").classList.toggle("on",t==="candlestick");
+ loadChart();if(H.ready)renderHistory();}
 
 function onMainRelayout(){
- if(rangeLock)return;
- const gd=document.getElementById("chart"),fl=gd._fullLayout;if(!fl||!fl.xaxis||!chartData.length)return;
- const [i0,i1]=idxRange(Array.isArray(fl.xaxis.range)?fl.xaxis.range:null,chartData.length);
- const yr=yRanges(chartData,chartDelta,i0,i1);
- const tk=buildTicks(chartData,curTf,i0,i1,plotW("chart"));
+ if(rangeLock||!chartData.length)return;
+ const gd=$("chart"),fl=gd._fullLayout;if(!fl||!fl.xaxis)return;
+ const[i0,i1]=idxRange(Array.isArray(fl.xaxis.range)?fl.xaxis.range:null,chartData.length);
+ const yr=yRanges(chartData,chartDelta,i0,i1),tk=buildTicks(chartData,curTf,i0,i1,plotW("chart"));
  rangeLock=true;
- Plotly.relayout(gd,{"yaxis.range":yr.price,"yaxis2.range":yr.vol,"yaxis3.range":yr.delta,
-  "xaxis.tickvals":tk.vals,"xaxis.ticktext":tk.texts});
+ Plotly.relayout(gd,{"yaxis.range":yr.price,"yaxis2.range":yr.vol,"yaxis3.range":yr.delta,"xaxis.tickvals":tk.vals,"xaxis.ticktext":tk.texts});
  setTimeout(()=>{rangeLock=false;},60);}
-
 function onHistRelayout(ev){
- if(rangeLock||!H.loaded)return;
+ if(rangeLock||!H.ready)return;
  if(ev&&ev["xaxis.range[0]"]===undefined&&ev["xaxis.autorange"]===undefined&&ev["xaxis.range"]===undefined)return;
- const gd=document.getElementById("hchart"),fl=gd._fullLayout;if(!fl||!fl.xaxis)return;
- const [i0,i1]=idxRange(Array.isArray(fl.xaxis.range)?fl.xaxis.range:null,H.data.length);
- const yr=yRanges(H.data,H.delta,i0,i1);
- const tk=buildTicks(H.data,H.tf,i0,i1,plotW("hchart"));
+ const gd=$("hchart"),fl=gd._fullLayout;if(!fl||!fl.xaxis)return;
+ const[i0,i1]=idxRange(Array.isArray(fl.xaxis.range)?fl.xaxis.range:null,H.data.length);
+ const yr=yRanges(H.data,H.delta,i0,i1),tk=buildTicks(H.data,H.tf,i0,i1,plotW("hchart"));
  rangeLock=true;
- Plotly.relayout(gd,{"yaxis.range":yr.price,"yaxis2.range":yr.vol,"yaxis3.range":yr.delta,
-  "xaxis.tickvals":tk.vals,"xaxis.ticktext":tk.texts});
+ Plotly.relayout(gd,{"yaxis.range":yr.price,"yaxis2.range":yr.vol,"yaxis3.range":yr.delta,"xaxis.tickvals":tk.vals,"xaxis.ticktext":tk.texts});
  setTimeout(()=>{rangeLock=false;},60);}
 
 async function loadChart(){
- setFocus();
- const info=document.getElementById("info");info.textContent="Загрузка…";
+ fetch("/api/focus",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({symbol:curSymbol,tf:curTf})}).catch(()=>{});
+ const info=$("info");info.textContent="Загрузка…";
  try{
-  const [rc,rd]=await Promise.all([fetch("/api/candles?symbol="+curSymbol+"&tf="+curTf),fetch("/api/delta?symbol="+curSymbol+"&tf="+curTf)]);
+  const[rc,rd]=await Promise.all([fetch("/api/candles?symbol="+curSymbol+"&tf="+curTf),fetch("/api/delta?symbol="+curSymbol+"&tf="+curTf)]);
   if(!rc.ok){info.textContent="Ошибка "+rc.status;return;}
   const data=await rc.json();let dl=[];if(rd.ok)dl=await rd.json();
   if(!Array.isArray(data)||!data.length){info.textContent="Нет данных";return;}
@@ -1112,381 +1245,303 @@ async function loadChart(){
   const dm={};dl.forEach(d=>dm[d.time]=d.delta);
   chartDelta=data.map(c=>dm[c.time]!==undefined?dm[c.time]:null);
   let keep=visRange("chart");
-  if(keep){keep=[Math.max(0,Math.min(data.length-1,keep[0])),Math.max(0,Math.min(data.length-1,keep[1]))];
-   if(keep[1]<=keep[0])keep=null;}
-  const [i0,i1]=idxRange(keep,data.length);
-  const yr=yRanges(chartData,chartDelta,i0,i1);
-  const tk=buildTicks(chartData,curTf,i0,i1,plotW("chart"));
-  const dec=baseDecor(chartData,chartLabels,chartDelta,curSymbol+" ("+TF_NAMES[curTf]+"), "+(curType==="ohlc"?"Bars":"Candles")+", "+chartLabels[0]+" - "+chartLabels[chartLabels.length-1]);
+  if(keep){keep=[Math.max(0,Math.min(data.length-1,keep[0])),Math.max(0,Math.min(data.length-1,keep[1]))];if(keep[1]<=keep[0])keep=null;}
+  const[i0,i1]=idxRange(keep,data.length),yr=yRanges(chartData,chartDelta,i0,i1),tk=buildTicks(chartData,curTf,i0,i1,plotW("chart"));
+  const dec=baseDecor(chartData,chartLabels,chartDelta,curSymbol+" ("+TFN[curTf]+"), "+chartLabels[0]+" - "+chartLabels[chartLabels.length-1]);
   const traces=baseTraces(chartData,chartLabels,chartDelta,curType,curSymbol);
-  if(backtestTrades.length&&backtestMeta&&backtestMeta.symbol===curSymbol&&backtestMeta.tf===curTf)
-   marksTraces(backtestTrades,chartLabels,chartData,"Бэктест").forEach(t=>traces.push(t));
-  if(online.marks.length)marksTraces(online.marks,chartLabels,chartData,"Онлайн").forEach(t=>traces.push(t));
-  if(online.position){const p=online.position;
-   dec.shapes.push({type:"line",xref:"paper",x0:0,x1:1,yref:"y",y0:p.stop,y1:p.stop,line:{color:DN,width:1.4,dash:"dash"}});
-   dec.shapes.push({type:"line",xref:"paper",x0:0,x1:1,yref:"y",y0:p.target,y1:p.target,line:{color:UP,width:1.4,dash:"dash"}});}
-  const gd=document.getElementById("chart");
-  await Plotly.react(gd,traces,baseLayout(yr,tk,dec.shapes,dec.annotations,keep),
-   {responsive:true,displayModeBar:false,scrollZoom:true,doubleClick:"reset"});
+  if(agentMarks.length)marksTraces(agentMarks,chartLabels,chartData,curTf,"Тест1").forEach(t=>traces.push(t));
+  if(agentPos){
+   dec.shapes.push({type:"line",xref:"paper",x0:0,x1:1,yref:"y",y0:agentPos.stop,y1:agentPos.stop,line:{color:WARN,width:1.5,dash:"dash"}});
+   dec.shapes.push({type:"line",xref:"paper",x0:0,x1:1,yref:"y",y0:agentPos.t2,y1:agentPos.t2,line:{color:UP,width:1.5,dash:"dash"}});
+   if(!agentPos.t1hit)dec.shapes.push({type:"line",xref:"paper",x0:0,x1:1,yref:"y",y0:agentPos.t1,y1:agentPos.t1,line:{color:ACCENT,width:1.2,dash:"dot"}});
+   dec.annotations.push({xref:"paper",x:0.004,yref:"y",y:agentPos.stop,xanchor:"left",text:"STOP "+fmtNum(agentPos.stop),showarrow:false,font:{size:10,color:WARN},bgcolor:"#fff",borderpad:2});
+   dec.annotations.push({xref:"paper",x:0.004,yref:"y",y:agentPos.t2,xanchor:"left",text:"T2 "+fmtNum(agentPos.t2),showarrow:false,font:{size:10,color:UP},bgcolor:"#fff",borderpad:2});}
+  const gd=$("chart");
+  await Plotly.react(gd,traces,baseLayout(yr,tk,dec.shapes,dec.annotations,keep),{responsive:true,displayModeBar:false,scrollZoom:true,doubleClick:"reset"});
   if(!mainAttached){gd.on("plotly_relayout",onMainRelayout);mainAttached=true;}
-  const last=chartData[chartData.length-1],prev=chartData[chartData.length-2]||last;
-  const chg=((last.close-prev.close)/prev.close*100).toFixed(2);
-  const ld=chartDelta[chartDelta.length-1];
-  info.textContent=curSymbol+": "+fmtNum(last.close)+" ("+chg+"%) | "+(ld==null?"Δ: —":"Δ: "+(ld>=0?"+":"")+fmtNum(ld));
+  const last=chartData[chartData.length-1],prev=chartData[chartData.length-2]||last,ld=chartDelta[chartDelta.length-1];
+  info.textContent=curSymbol+": "+fmtNum(last.close)+" ("+((last.close-prev.close)/prev.close*100).toFixed(2)+"%) | "+(ld==null?"Δ: —":"Δ: "+(ld>=0?"+":"")+fmtNum(ld));
  }catch(e){info.textContent="Ошибка: "+e;}}
 
-// ================= ИСТОРИЯ =================
-function hPreset(){
- const p=document.getElementById("h_preset").value;
- const now=new Date(),iso=d=>d.toISOString().slice(0,10);
- let from,to=iso(now);
- if(p==="2025"){from="2025-01-01";to="2025-12-31";}
- else if(p==="2026"){from="2026-01-01";}
- else if(p==="both"){from="2025-01-01";}
- else if(p==="q"){from=iso(new Date(now.getTime()-90*86400000));}
- else return;
- document.getElementById("h_from").value=from;
- document.getElementById("h_to").value=to;}
-document.getElementById("h_preset").onchange=hPreset;
-function hSym(){const c=document.getElementById("h_custom").value.trim().toUpperCase();return c||hsel.value;}
-function setBox(id,text,kind){const el=document.getElementById(id);el.className="box"+(kind?" "+kind:"");el.textContent=text;}
+function agentParams(){return{bar_mult:+$("a_bar").value,close_pct:+$("a_close").value,eng_vol:+$("a_eng").value,
+ retest:+$("a_retest").value,r1:+$("a_r1").value,r2:+$("a_r2").value,sess_from:$("a_from").value,
+ sess_to:$("a_to").value,reverse:$("a_rev").checked};}
+$("agStart").onclick=async()=>{
+ beep("open");
+ const r=await fetch("/api/agent/start",{method:"POST",headers:{"Content-Type":"application/json"},
+  body:JSON.stringify({symbol:curSymbol,params:agentParams()})});
+ if(r.ok){$("agPill").className="pill on";$("agPill").textContent="работает";}
+ pollStatus();};
+$("agStop").onclick=async()=>{await fetch("/api/agent/stop",{method:"POST"});pollStatus();};
 
-let hTimer=null;
-async function loadHistory(autorun){
- const sym=hSym(),tf=+document.getElementById("h_tf").value;
- const from=document.getElementById("h_from").value,to=document.getElementById("h_to").value;
- if(!from||!to){setBox("h_status","Укажи даты периода.","err");return;}
- const f=Math.floor(new Date(from+"T00:00:00+03:00").getTime()/1000);
- const t=Math.floor(new Date(to+"T23:59:59+03:00").getTime()/1000);
- const btn=document.getElementById("h_loadBtn");btn.disabled=true;
- const t0=Date.now();
- setBox("h_status","⏳ Загружаю "+sym+" "+TF_NAMES[tf]+" ("+from+" … "+to+")… 0 c");
- if(hTimer)clearInterval(hTimer);
- hTimer=setInterval(()=>{setBox("h_status","⏳ Загружаю "+sym+" "+TF_NAMES[tf]+"… "+Math.round((Date.now()-t0)/1000)+" c");},1000);
+async function pollStatus(){
  try{
-  const r=await fetch("/api/history_candles?symbol="+sym+"&tf="+tf+"&from="+f+"&to="+t);
-  const j=await r.json();
-  clearInterval(hTimer);hTimer=null;btn.disabled=false;
-  if(!r.ok){setBox("h_status","❌ "+(j.error||r.status),"err");return;}
-  if(!j.candles||!j.candles.length){setBox("h_status","По "+sym+" за этот период данных нет — контракт мог ещё не торговаться или уже экспирировался. Выбери другой контракт/период.","warn");return;}
-  H.sym=sym;H.tf=tf;H.from=from;H.to=to;H.data=j.candles;
-  H.labels=H.data.map(c=>fmtTs(c.time,tf));
-  H.deltaReal=j.delta_real_count||0;
-  const dm={};(j.delta||[]).forEach(x=>dm[x.time]=x.delta);
-  const approx=document.getElementById("h_approx").checked;
-  H.delta=H.data.map(c=>dm[c.time]!==undefined?dm[c.time]:(approx?(c.close>=c.open?c.volume:-c.volume):null));
-  H.trades=[];H.stats=null;H.selected=-1;H.loaded=true;H.strategy="";
-  document.getElementById("h_chartTag").textContent=sym+" · "+TF_NAMES[tf]+" · "+from+" … "+to;
-  document.getElementById("h_barsPill").textContent="баров: "+H.data.length;
-  const dp=document.getElementById("h_deltaPill");
-  if(H.deltaReal>0){dp.className="pill on";dp.textContent="дельта реальная: "+H.deltaReal+" баров";}
-  else if(approx){dp.className="pill info";dp.textContent="дельта: оценка по свечам";}
-  else{dp.className="pill off";dp.textContent="дельта: нет за период";}
-  document.getElementById("h_runTag").textContent="не запущена";
-  document.querySelector("#h_trades tbody").innerHTML='<tr><td colspan="9" style="text-align:center;color:var(--muted)">Стратегия ещё не запускалась на этой истории.</td></tr>';
-  document.getElementById("h_stats").innerHTML="";
-  Plotly.purge("hEquity");
-  setBox("h_status","✅ Загружено "+H.data.length+" баров: "+H.labels[0]+" … "+H.labels[H.labels.length-1]+". Реальной дельты за период: "+H.deltaReal+" баров. Запускай стратегию ниже.","ok");
-  renderHistory(true);
-  if(autorun)runHistoryStrategy();
- }catch(e){clearInterval(hTimer);hTimer=null;btn.disabled=false;setBox("h_status","❌ "+e,"err");}}
-document.getElementById("hLoadForm").onsubmit=e=>{e.preventDefault();loadHistory(false);};
-
-function renderHistory(resetRange){
- if(!H.loaded)return;
- const keep=resetRange?null:visRange("hchart");
- const [i0,i1]=idxRange(keep,H.data.length);
- const yr=yRanges(H.data,H.delta,i0,i1);
- const tk=buildTicks(H.data,H.tf,i0,i1,plotW("hchart"));
- const title=H.sym+" ("+TF_NAMES[H.tf]+"), "+(curType==="ohlc"?"Bars":"Candles")+", "+H.labels[0]+" - "+H.labels[H.labels.length-1]+
-   (H.trades.length?"  |  сделок: "+H.trades.length:"");
- const dec=baseDecor(H.data,H.labels,H.delta,title);
- const traces=baseTraces(H.data,H.labels,H.delta,curType,H.sym);
- if(document.getElementById("h_showAll").checked&&H.trades.length)
-  marksTraces(H.trades,H.labels,H.data,"Сделка").forEach(t=>traces.push(t));
- if(H.selected>=0&&H.trades[H.selected]){
-  const t=H.trades[H.selected];
-  const idx={};H.data.forEach((c,i)=>{idx[c.time]=i;});
-  const ei=idx[t.entry_time],xi=idx[t.exit_time];
-  if(ei!==undefined){
-   const x0=H.labels[ei],x1=(xi!==undefined?H.labels[xi]:H.labels[Math.min(H.data.length-1,ei+1)]);
-   dec.shapes.push({type:"rect",xref:"x",x0:x0,x1:x1,yref:"y",y0:Math.min(t.stop,t.target),y1:Math.max(t.stop,t.target),
-     fillcolor:"rgba(31,119,180,0.07)",line:{width:0},layer:"below"});
-   dec.shapes.push({type:"line",xref:"x",x0:x0,x1:x1,yref:"y",y0:t.stop,y1:t.stop,line:{color:WARN,width:1.6,dash:"dash"}});
-   dec.shapes.push({type:"line",xref:"x",x0:x0,x1:x1,yref:"y",y0:t.target,y1:t.target,line:{color:UP,width:1.6,dash:"dash"}});
-   dec.annotations.push({xref:"x",x:x0,yref:"y",y:t.stop,xanchor:"left",text:"STOP "+fmtNum(t.stop),showarrow:false,font:{size:10,color:WARN},bgcolor:"#fff",borderpad:2});
-   dec.annotations.push({xref:"x",x:x0,yref:"y",y:t.target,xanchor:"left",text:"TARGET "+fmtNum(t.target),showarrow:false,font:{size:10,color:UP},bgcolor:"#fff",borderpad:2});
-   traces.push({type:"scatter",mode:"markers",x:[x0],y:[t.entry],
-     marker:{symbol:t.direction==="long"?"triangle-up":"triangle-down",size:17,color:INFO,line:{color:INK,width:1.5}},
-     name:"Выбранная: вход",hoverinfo:"text",
-     text:["Сделка #"+(H.selected+1)+"<br>"+(t.direction==="long"?"ЛОНГ":"ШОРТ")+" "+fmtNum(t.entry)+"<br>стоп "+fmtNum(t.stop)+" / тейк "+fmtNum(t.target)]});
-   if(xi!==undefined)traces.push({type:"scatter",mode:"markers",x:[H.labels[xi]],y:[t.exit_price],
-     marker:{symbol:"x",size:15,color:t.result_r>0?UP:DN,line:{color:INFO,width:2}},
-     name:"Выбранная: выход",hoverinfo:"text",
-     text:["Выход "+fmtNum(t.exit_price)+" ("+(t.result_r>0?"+":"")+t.result_r+"R)"]});
+  const j=await (await fetch("/api/status")).json();
+  const ws=$("wsStatus");
+  ws.textContent="WS: "+(j.ws?"ok":"off")+" | сделок "+j.trades+" | Тест1: "+(j.agent.running?"вкл":"выкл");
+  ws.classList.toggle("bad",!j.ws);
+  const a=j.agent;
+  $("agPill").className="pill "+(a.running?"on":"off");
+  $("agPill").textContent=a.running?"работает":"остановлена";
+  $("agSym").textContent=a.symbol+" · 5м · открыто "+a.opened+" / закрыто "+a.closed;
+  agentPos=a.pos;
+  const pc=$("agPos");
+  if(a.pos){
+   pc.innerHTML="<div>Направление<b class='"+(a.pos.dir==="long"?"win":"loss")+"'>"+(a.pos.dir==="long"?"ЛОНГ":"ШОРТ")+"</b></div>"+
+    "<div>Вход<b>"+fmtNum(a.pos.entry)+"</b></div><div>Стоп<b>"+fmtNum(a.pos.stop)+(a.pos.be?" (б/у)":"")+"</b></div>"+
+    "<div>T1 2R<b>"+fmtNum(a.pos.t1)+(a.pos.t1hit?" ✓":"")+"</b></div><div>T2 4R<b>"+fmtNum(a.pos.t2)+"</b></div>"+
+    "<div>Накоплено<b class='"+(a.pos.real>=0?"win":"loss")+"'>"+(a.pos.real>=0?"+":"")+a.pos.real+"R</b></div>";
+  }else if(a.pending){
+   pc.innerHTML="<div>Заявка<b class='"+(a.pending.dir==="long"?"win":"loss")+"'>"+(a.pending.dir==="long"?"ЛОНГ":"ШОРТ")+"</b></div>"+
+    "<div>Ждём тест середины<b>"+fmtNum(a.pending.mid)+"</b></div><div>Отмена за<b>"+fmtNum(a.pending.stop)+"</b></div>"+
+    "<div>Осталось баров<b>"+a.pending.left+"</b></div>";
+  }else{
+   pc.innerHTML="<div>Состояние<b>"+(a.running?"ждём сигнал":"остановлена")+"</b></div><div>Открыто сделок<b>"+a.opened+"</b></div><div>Закрыто<b>"+a.closed+"</b></div>";
   }
- }
- const gd=document.getElementById("hchart");
- Plotly.react(gd,traces,baseLayout(yr,tk,dec.shapes,dec.annotations,keep),
-  {responsive:true,displayModeBar:false,scrollZoom:true,doubleClick:"reset"});
- if(!histAttached){gd.on("plotly_relayout",onHistRelayout);histAttached=true;}}
+  setBox("agLog",(a.error?"⚠ "+a.error+"\n":"")+(a.log.length?a.log.join("\n"):"Событий пока нет."),a.error?"err":(a.running?"ok":""));
+  if(a.opened>lastOpened){lastOpened=a.opened;beep("open");}
+  if(a.closed>lastClosed){lastClosed=a.closed;beep("win");}
+  if(curTab==="chart")loadChart();
+  if(curTab==="trades")loadJournal();
+ }catch(e){}}
 
-function hParams(){return{mult:+document.getElementById("h_mult").value,lookback:+document.getElementById("h_lookback").value,
- rr:+document.getElementById("h_rr").value,stop_mode:document.getElementById("h_stopmode").value,
- fixed_stop:+document.getElementById("h_fixed").value,direction:document.getElementById("h_dir").value,
- max_hold:+document.getElementById("h_hold").value,breakeven:document.getElementById("h_be").checked,
- session:document.getElementById("h_sess").checked,delta_confirm:document.getElementById("h_dconf").checked};}
+// ---------- history ----------
+function buildTfBar(){
+ const box=$("h_tfs");box.innerHTML="";
+ AGGT.forEach(tf=>{const b=document.createElement("button");
+  b.className="ghost mini"+(tf===H.tf?" on":"");b.textContent=AGGN[tf]||tf;
+  b.onclick=()=>{H.tf=tf;applyTf(true);};box.appendChild(b);});}
 
-async function runHistoryStrategy(){
- if(!H.loaded){setBox("h_runStatus","Сначала загрузи историю.","err");return;}
- const btn=document.getElementById("h_runBtn");btn.disabled=true;
- const strategy=document.getElementById("h_strategy").value;
- setBox("h_runStatus","⏳ Считаю стратегию на "+H.data.length+" барах…");
- try{
-  const r=await fetch("/api/history_run",{method:"POST",headers:{"Content-Type":"application/json"},
-   body:JSON.stringify({strategy:strategy,symbol:H.sym,tf:H.tf,from_date:H.from,to_date:H.to,params:hParams()})});
-  const j=await r.json();btn.disabled=false;
-  if(!r.ok){setBox("h_runStatus","❌ "+(j.error||r.status),"err");return;}
-  H.trades=j.trades;H.stats=j.stats;H.strategy=strategy;H.selected=-1;
-  document.getElementById("h_runTag").textContent=(strategy==="breakout_volume"?"№1 Перебой объёма":"№2 Импульс дельты")+" · сделок: "+j.stats.total;
-  renderHistoryStats(j);
-  renderHistory(false);
-  renderEquity();
-  setBox("h_runStatus","✅ Готово: "+j.stats.total+" сделок на "+j.candles_loaded+" барах. Кликни строку в таблице — сделка подсветится на графике.","ok");
- }catch(e){btn.disabled=false;setBox("h_runStatus","❌ "+e,"err");}}
-document.getElementById("hRunForm").onsubmit=e=>{e.preventDefault();runHistoryStrategy();};
-document.getElementById("h_clearBtn").onclick=()=>{
- H.trades=[];H.stats=null;H.selected=-1;H.strategy="";
- document.getElementById("h_runTag").textContent="не запущена";
- document.getElementById("h_stats").innerHTML="";
- document.querySelector("#h_trades tbody").innerHTML='<tr><td colspan="9" style="text-align:center;color:var(--muted)">Сделки убраны с графика. Запусти стратегию снова.</td></tr>';
- Plotly.purge("hEquity");renderHistory(false);
- setBox("h_runStatus","Сделки убраны. График истории чистый.");};
+function applyTf(autoZoom){
+ if(!H.ready)return;
+ H.data=aggregate(H.base,H.tf);
+ H.labels=H.data.map(c=>fmtTs(c.time,H.tf));
+ H.delta=H.data.map(()=>null);
+ buildTfBar();
+ $("h_bars").textContent="баров: "+H.data.length.toLocaleString("ru-RU");
+ $("h_tag").textContent="RTS · "+(AGGN[H.tf]||H.tf)+" · "+H.from+" — "+H.to;
+ renderHistory(autoZoom);}
 
-function renderHistoryStats(j){
- const s=j.stats;
- const rs=j.trades.map(t=>t.result_r);
- const exp=rs.length?(rs.reduce((a,b)=>a+b,0)/rs.length):0;
- let streak=0,maxStreak=0;
- rs.forEach(r=>{if(r<=0){streak++;maxStreak=Math.max(maxStreak,streak);}else streak=0;});
- const held=j.trades.length?Math.round(j.trades.reduce((a,t)=>a+(t.bars_held||0),0)/j.trades.length):0;
- document.getElementById("h_stats").innerHTML=
-  "<span>Сделок: <b>"+s.total+"</b></span>"+
-  "<span>Winrate: <b>"+s.winrate+"%</b></span>"+
-  "<span>Profit Factor: <b>"+(s.pf!==null?s.pf:"—")+"</b></span>"+
-  "<span>ΣR: <b class='"+(s.total_r>=0?"win":"loss")+"'>"+(s.total_r>=0?"+":"")+s.total_r+"</b></span>"+
-  "<span>Ожидание/сделку: <b class='"+(exp>=0?"win":"loss")+"'>"+(exp>=0?"+":"")+exp.toFixed(2)+"R</b></span>"+
-  "<span>Макс. серия убытков: <b>"+maxStreak+"</b></span>"+
-  "<span>Среднее удержание: <b>"+held+" бар.</b></span>"+
-  "<span>Баров: <b>"+j.candles_loaded+"</b></span>";
- const tb=document.querySelector("#h_trades tbody");tb.innerHTML="";
- if(!j.trades.length){tb.innerHTML='<tr><td colspan="9" style="text-align:center;color:var(--muted)">Стратегия не дала сделок на этом периоде — ослабь множитель или расширь период.</td></tr>';return;}
- j.trades.forEach((t,i)=>{
-  const tr=document.createElement("tr");
-  tr.innerHTML="<td>"+(i+1)+"</td><td>"+fmtTs(t.entry_time,H.tf)+"</td><td>"+(t.direction==="long"?"🟢 лонг":"🔴 шорт")+"</td>"+
-   "<td>"+fmtNum(t.entry)+"</td><td>"+fmtNum(t.stop)+"</td><td>"+fmtNum(t.target)+"</td>"+
-   "<td>"+fmtTs(t.exit_time,H.tf)+"</td><td>"+(t.bars_held||"—")+"</td>"+
-   "<td class='"+(t.result_r>0?"win":"loss")+"'>"+(t.result_r>0?"+":"")+t.result_r+"R</td>";
-  tr.onclick=()=>selectTrade(i);
-  tb.appendChild(tr);});}
+async function startHistory(force){
+ if(H.ready&&!force){renderHistory();if(H.trades.length)renderEquity();return;}
+ if(H.poll)return;
+ const url="/api/history/data"+(force?"?force=1":"");
+ const tick=async()=>{
+  try{
+   const j=await (await fetch(url)).json();
+   if(j.ready){
+    clearInterval(H.poll);H.poll=null;
+    H.ready=true;H.base=j.candles;H.rolls=j.rolls||[];H.contracts=j.contracts||[];
+    H.from=j.from;H.to=j.to;
+    $("h_range").textContent=j.from+" — "+j.to;
+    $("h_contracts").textContent=H.contracts.join(" → ");
+    $("h_rolls").textContent="склеек: "+H.rolls.length;
+    $("h_empty").style.display="none";
+    $("h_prog").style.width="100%";
+    setBox("h_status","✅ История загружена: "+H.base.length.toLocaleString("ru-RU")+" пятиминутных баров, контракты "+H.contracts.join(" → ")+". Данные сохранены локально — следующий раз откроется мгновенно.","ok");
+    applyTf(true);
+    runHistory();
+   }else{
+    const pct=j.total?Math.round(j.done/j.total*100):0;
+    $("h_prog").style.width=pct+"%";
+    setBox("h_status","⏳ Качаю RTS 2026 с брокера: "+j.done+"/"+j.total+" ("+pct+"%)\n"+(j.log||[]).join("\n")+(j.error?("\n⚠ "+j.error):""),j.error?"err":"");
+   }
+  }catch(e){setBox("h_status","❌ "+e,"err");}
+ };
+ await tick();
+ if(!H.ready)H.poll=setInterval(tick,1500);}
 
-function selectTrade(i){
- H.selected=(H.selected===i?-1:i);
- document.querySelectorAll("#h_trades tbody tr").forEach((tr,k)=>tr.classList.toggle("sel",k===H.selected));
- renderHistory(false);
- if(H.selected>=0&&document.getElementById("h_zoomSel").checked)zoomToTrade();}
+$("h_reload").onclick=()=>{H.ready=false;H.trades=[];H.stats=null;H.selected=-1;
+ $("h_stats").innerHTML="";Plotly.purge("hEquity");startHistory(true);};
+$("h_showRolls").onchange=()=>renderHistory();
+$("h_showAll").onchange=()=>renderHistory();
+document.querySelectorAll("[data-zoom]").forEach(b=>b.onclick=()=>{
+ if(!H.ready)return;
+ const v=b.dataset.zoom;
+ if(v==="all"){rangeLock=true;Plotly.relayout("hchart",{"xaxis.autorange":true});setTimeout(()=>{rangeLock=false;renderHistory(true);},90);return;}
+ const days=+v,per=Math.max(1,Math.round(days*24*3600/H.tf*0.42));
+ const hi=H.data.length-1,lo=Math.max(0,hi-per);
+ zoomRange(lo,hi);});
 
-function zoomToTrade(){
- if(H.selected<0||!H.trades[H.selected]){setBox("h_runStatus","Сначала выбери сделку в таблице.","warn");return;}
- const t=H.trades[H.selected];
- const idx={};H.data.forEach((c,i)=>{idx[c.time]=i;});
- const a=idx[t.entry_time]??0,b=idx[t.exit_time]??a+1;
- const pad=Math.max(12,Math.round((b-a)*0.8));
- const lo=Math.max(0,a-pad),hi=Math.min(H.data.length-1,b+pad);
- const yr=yRanges(H.data,H.delta,lo,hi);
- const tk=buildTicks(H.data,H.tf,lo,hi,plotW("hchart"));
+function zoomRange(lo,hi){
+ const yr=yRanges(H.data,H.delta,lo,hi),tk=buildTicks(H.data,H.tf,lo,hi,plotW("hchart"));
  rangeLock=true;
  Plotly.relayout("hchart",{"xaxis.range":[lo-0.5,hi+0.5],"yaxis.range":yr.price,"yaxis2.range":yr.vol,
   "yaxis3.range":yr.delta,"xaxis.tickvals":tk.vals,"xaxis.ticktext":tk.texts});
  setTimeout(()=>{rangeLock=false;},80);}
-document.getElementById("h_zoomTrade").onclick=zoomToTrade;
-document.getElementById("h_resetZoom").onclick=()=>{
- rangeLock=true;
- Plotly.relayout("hchart",{"xaxis.autorange":true});
- setTimeout(()=>{rangeLock=false;renderHistory(true);},90);};
-document.getElementById("h_showAll").onchange=()=>renderHistory(false);
-document.getElementById("h_approx").onchange=()=>{
- if(!H.loaded)return;
- const approx=document.getElementById("h_approx").checked;
- if(approx){H.delta=H.data.map((c,i)=>H.delta[i]==null?(c.close>=c.open?c.volume:-c.volume):H.delta[i]);}
- else{H.delta=H.data.map(()=>null);
-  fetch("/api/history_candles?symbol="+H.sym+"&tf="+H.tf+"&from="+Math.floor(new Date(H.from+"T00:00:00+03:00").getTime()/1000)+"&to="+Math.floor(new Date(H.to+"T23:59:59+03:00").getTime()/1000))
-   .then(r=>r.json()).then(j=>{const dm={};(j.delta||[]).forEach(x=>dm[x.time]=x.delta);
-    H.delta=H.data.map(c=>dm[c.time]!==undefined?dm[c.time]:null);renderHistory(false);}).catch(()=>{});}
- const dp=document.getElementById("h_deltaPill");
- if(H.deltaReal>0){dp.className="pill on";dp.textContent="дельта реальная: "+H.deltaReal+" баров";}
- else if(approx){dp.className="pill info";dp.textContent="дельта: оценка по свечам";}
- else{dp.className="pill off";dp.textContent="дельта: нет за период";}
- renderHistory(false);};
+
+function renderHistory(reset){
+ if(!H.ready||!H.data.length)return;
+ let keep=reset?null:visRange("hchart");
+ if(reset&&H.data.length>4000)keep=[H.data.length-4000,H.data.length-1];
+ const[i0,i1]=idxRange(keep,H.data.length);
+ const yr=yRanges(H.data,H.delta,i0,i1),tk=buildTicks(H.data,H.tf,i0,i1,plotW("hchart"));
+ const dec=baseDecor(H.data,H.labels,H.delta,"RTS ("+(AGGN[H.tf]||H.tf)+"), "+H.labels[0]+" - "+H.labels[H.labels.length-1]+(H.trades.length?"  |  сделок: "+H.trades.length:""));
+ const traces=baseTraces(H.data,H.labels,H.delta,curType,"RTS");
+ const idx={};H.data.forEach((c,i)=>{idx[c.time]=i;});
+ if($("h_showRolls").checked)H.rolls.forEach(rl=>{
+  const ri=idx[bucket(rl.time,H.tf)];if(ri===undefined)return;
+  dec.shapes.push({type:"line",xref:"x",x0:H.labels[ri],x1:H.labels[ri],yref:"paper",y0:0,y1:1,line:{color:WARN,width:1.4,dash:"dash"}});
+  dec.annotations.push({xref:"x",x:H.labels[ri],yref:"paper",y:0.985,xanchor:"left",yanchor:"top",
+   text:"⟂ "+rl.from+"→"+rl.to,showarrow:false,font:{size:10,color:WARN},bgcolor:"#fff",borderpad:2});});
+ if($("h_showAll").checked&&H.trades.length)marksTraces(H.trades,H.labels,H.data,H.tf,"Тест1").forEach(t=>traces.push(t));
+ if(H.selected>=0&&H.trades[H.selected]){
+  const t=H.trades[H.selected],ei=idx[bucket(t.entry_time,H.tf)],xi=idx[bucket(t.exit_time,H.tf)];
+  if(ei!==undefined){
+   const x0=H.labels[ei],x1=(xi!==undefined?H.labels[xi]:H.labels[Math.min(H.data.length-1,ei+1)]);
+   dec.shapes.push({type:"rect",xref:"x",x0,x1,yref:"y",y0:Math.min(t.stop,t.target),y1:Math.max(t.stop,t.target),fillcolor:"rgba(31,119,180,0.07)",line:{width:0},layer:"below"});
+   dec.shapes.push({type:"line",xref:"x",x0,x1,yref:"y",y0:t.stop,y1:t.stop,line:{color:WARN,width:1.6,dash:"dash"}});
+   dec.shapes.push({type:"line",xref:"x",x0,x1,yref:"y",y0:t.target,y1:t.target,line:{color:UP,width:1.6,dash:"dash"}});
+   dec.shapes.push({type:"line",xref:"x",x0,x1,yref:"y",y0:t.target1,y1:t.target1,line:{color:ACCENT,width:1.2,dash:"dot"}});
+   dec.annotations.push({xref:"x",x:x0,yref:"y",y:t.stop,xanchor:"left",text:"STOP "+fmtNum(t.stop),showarrow:false,font:{size:10,color:WARN},bgcolor:"#fff",borderpad:2});
+   dec.annotations.push({xref:"x",x:x0,yref:"y",y:t.target1,xanchor:"left",text:"T1 50% "+fmtNum(t.target1),showarrow:false,font:{size:10,color:ACCENT},bgcolor:"#fff",borderpad:2});
+   dec.annotations.push({xref:"x",x:x0,yref:"y",y:t.target,xanchor:"left",text:"T2 "+fmtNum(t.target),showarrow:false,font:{size:10,color:UP},bgcolor:"#fff",borderpad:2});
+   traces.push({type:"scatter",mode:"markers",x:[x0],y:[t.entry],marker:{symbol:t.direction==="long"?"triangle-up":"triangle-down",size:17,color:INFO,line:{color:INK,width:1.5}},name:"Вход",hoverinfo:"text",text:["#"+(H.selected+1)+" "+(t.direction==="long"?"ЛОНГ":"ШОРТ")+" "+fmtNum(t.entry)+"<br>"+(t.note||"")]});
+   if(xi!==undefined)traces.push({type:"scatter",mode:"markers",x:[H.labels[xi]],y:[t.exit_price],marker:{symbol:"x",size:15,color:t.result_r>0?UP:DN,line:{color:INFO,width:2}},name:"Выход",hoverinfo:"text",text:["Выход "+fmtNum(t.exit_price)+" ("+(t.result_r>0?"+":"")+t.result_r+"R)"]});}}
+ const gd=$("hchart");
+ Plotly.react(gd,traces,baseLayout(yr,tk,dec.shapes,dec.annotations,keep),{responsive:true,displayModeBar:false,scrollZoom:true,doubleClick:"reset"});
+ if(!histAttached){gd.on("plotly_relayout",onHistRelayout);histAttached=true;}}
+
+function histParams(){return{sess_from:$("p_from").value,sess_to:$("p_to").value,sess_mult:+$("p_sess").value,
+ bar_mult:+$("p_bar").value,range_mult:+$("p_range").value,close_pct:+$("p_close").value,
+ eng_min:+$("p_emin").value,eng_max:+$("p_emax").value,eng_vol:+$("p_evol").value,
+ narrow_r:+$("p_nr").value,narrow_m:+$("p_nm").value,retest:+$("p_retest").value,buf:+$("p_buf").value,
+ r1:+$("p_r1").value,r2:+$("p_r2").value,hold:+$("p_hold").value,reverse:$("p_rev").checked};}
+
+async function runHistory(){
+ if(!H.ready){setBox("h_runStatus","История ещё загружается.","warn");return;}
+ const btn=$("h_run");btn.disabled=true;
+ setBox("h_runStatus","⏳ Тест1 проходит по "+H.base.length.toLocaleString("ru-RU")+" барам…");
+ try{
+  const r=await fetch("/api/history/run",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({params:histParams()})});
+  const j=await r.json();btn.disabled=false;
+  if(!r.ok){setBox("h_runStatus","❌ "+(j.error||r.status),"err");return;}
+  H.trades=j.trades;H.stats=j.stats;H.selected=-1;
+  $("h_runTag").textContent="Тест1 · "+j.stats.total+" сделок";
+  renderHistStats(j);renderHistory();renderEquity();
+  setBox("h_runStatus","✅ Готово: "+j.stats.total+" сделок на всём 2026 году. Клик по строке таблицы — подсветка входа, стопа, T1 и T2 на графике.","ok");
+ }catch(e){btn.disabled=false;setBox("h_runStatus","❌ "+e,"err");}}
+$("h_run").onclick=runHistory;
+$("h_clear").onclick=()=>{H.trades=[];H.stats=null;H.selected=-1;
+ $("h_runTag").textContent="не запущена";$("h_stats").innerHTML="";
+ document.querySelector("#h_trades tbody").innerHTML='<tr><td colspan="10" style="text-align:center;color:var(--muted)">Сделки убраны. Нажми «Запуск».</td></tr>';
+ Plotly.purge("hEquity");renderHistory();setBox("h_runStatus","Сделки убраны с графика.");};
+
+function renderHistStats(j){
+ const s=j.stats,rs=j.trades.map(t=>t.result_r);
+ const exp=rs.length?rs.reduce((a,b)=>a+b,0)/rs.length:0;
+ let st=0,mx=0;rs.forEach(r=>{if(r<=0){st++;mx=Math.max(mx,st);}else st=0;});
+ const held=j.trades.length?Math.round(j.trades.reduce((a,t)=>a+(t.bars_held||0),0)/j.trades.length):0;
+ $("h_stats").innerHTML="<span>Сделок: <b>"+s.total+"</b></span><span>Winrate: <b>"+s.winrate+"%</b></span>"+
+  "<span>PF: <b>"+(s.pf!==null?s.pf:"—")+"</b></span><span>ΣR: <b class='"+(s.total_r>=0?"win":"loss")+"'>"+(s.total_r>=0?"+":"")+s.total_r+"</b></span>"+
+  "<span>Ожидание: <b class='"+(exp>=0?"win":"loss")+"'>"+(exp>=0?"+":"")+exp.toFixed(2)+"R</b></span>"+
+  "<span>Серия убытков: <b>"+mx+"</b></span><span>Удержание: <b>"+held+" бар.</b></span>";
+ const tb=document.querySelector("#h_trades tbody");tb.innerHTML="";
+ if(!j.trades.length){tb.innerHTML='<tr><td colspan="10" style="text-align:center;color:var(--muted)">Сделок нет — ослабь параметры.</td></tr>';return;}
+ j.trades.forEach((t,i)=>{const tr=document.createElement("tr");
+  tr.innerHTML="<td>"+(i+1)+"</td><td>"+fmtTs(t.entry_time,300)+"</td><td>"+(t.direction==="long"?"🟢":"🔴")+"</td>"+
+   "<td>"+fmtNum(t.entry)+"</td><td>"+fmtNum(t.stop)+"</td><td>"+fmtNum(t.target1)+"</td><td>"+fmtNum(t.target)+"</td>"+
+   "<td>"+fmtTs(t.exit_time,300)+"</td><td>"+(t.bars_held||"—")+"</td>"+
+   "<td class='"+(t.result_r>0?"win":"loss")+"'>"+(t.result_r>0?"+":"")+t.result_r+"R</td>";
+  tr.title=t.note||"";tr.onclick=()=>selectTrade(i);tb.appendChild(tr);});}
+
+function selectTrade(i){
+ H.selected=(H.selected===i?-1:i);
+ document.querySelectorAll("#h_trades tbody tr").forEach((tr,k)=>tr.classList.toggle("sel",k===H.selected));
+ renderHistory();
+ if(H.selected>=0&&$("h_zoomSel").checked){
+  const t=H.trades[H.selected],idx={};H.data.forEach((c,i)=>{idx[c.time]=i;});
+  const a=idx[bucket(t.entry_time,H.tf)]??0,b=idx[bucket(t.exit_time,H.tf)]??a+1;
+  const pad=Math.max(14,Math.round((b-a)*0.9));
+  zoomRange(Math.max(0,a-pad),Math.min(H.data.length-1,b+pad));}}
 
 function renderEquity(){
  if(!H.trades.length){Plotly.purge("hEquity");return;}
- let cum=0;const x=[],y=[],colors=[];
- H.trades.forEach((t,i)=>{cum+=t.result_r;x.push(i+1);y.push(+cum.toFixed(2));colors.push(t.result_r>0?UP:DN);});
- Plotly.react("hEquity",[{x:x,y:y,type:"scatter",mode:"lines+markers",
-   line:{color:ACCENT,width:2,shape:"linear"},marker:{size:6,color:colors,line:{color:INK,width:.5}},
-   hovertemplate:"сделка %{x}<br>ΣR: %{y}<extra></extra>"}],
-  {paper_bgcolor:"#fff",plot_bgcolor:"#fff",font:{color:INK,size:11,family:"Segoe UI, Arial"},
-   margin:{l:44,r:14,t:22,b:28},showlegend:false,
-   title:{text:"Кривая результата (накопленный R)",font:{size:12,color:INK},x:0.01},
+ let c=0;const x=[],y=[],col=[];
+ H.trades.forEach((t,i)=>{c+=t.result_r;x.push(i+1);y.push(+c.toFixed(2));col.push(t.result_r>0?UP:DN);});
+ Plotly.react("hEquity",[{x,y,type:"scatter",mode:"lines+markers",line:{color:ACCENT,width:2},
+  marker:{size:5,color:col,line:{color:INK,width:.4}},hovertemplate:"сделка %{x}<br>ΣR: %{y}<extra></extra>"}],
+  {paper_bgcolor:"#fff",plot_bgcolor:"#fff",font:{color:INK,size:11},margin:{l:44,r:14,t:22,b:28},showlegend:false,
+   title:{text:"Кривая результата Тест1 (ΣR)",font:{size:12},x:0.01},
    xaxis:{title:{text:"№ сделки",font:{size:10}},gridcolor:"#ececec",linecolor:INK,zeroline:false},
-   yaxis:{title:{text:"ΣR",font:{size:10}},gridcolor:"#ececec",linecolor:INK,zeroline:true,zerolinecolor:DN,zerolinewidth:1}},
+   yaxis:{title:{text:"ΣR",font:{size:10}},gridcolor:"#ececec",linecolor:INK,zeroline:true,zerolinecolor:DN}},
   {responsive:true,displayModeBar:false});}
 
-document.getElementById("h_csv").onclick=()=>{
- if(!H.trades.length){setBox("h_runStatus","Нет сделок для экспорта — сначала запусти стратегию.","warn");return;}
- const head="n,symbol,tf,direction,entry_time,entry,stop,target,exit_time,exit_price,result_r,bars_held,note";
- const rows=H.trades.map((t,i)=>[i+1,H.sym,TF_NAMES[H.tf],t.direction,
-  new Date(t.entry_time*1000).toISOString(),t.entry,t.stop,t.target,
-  new Date(t.exit_time*1000).toISOString(),t.exit_price,t.result_r,t.bars_held||"",
+$("h_csv").onclick=()=>{
+ if(!H.trades.length){setBox("h_runStatus","Нет сделок для экспорта.","warn");return;}
+ const head="n,direction,entry_time,entry,stop,target1,target2,exit_time,exit_price,result_r,bars_held,note";
+ const rows=H.trades.map((t,i)=>[i+1,t.direction,new Date(t.entry_time*1000).toISOString(),t.entry,t.stop,
+  t.target1,t.target,new Date(t.exit_time*1000).toISOString(),t.exit_price,t.result_r,t.bars_held||"",
   '"'+String(t.note||"").replace(/"/g,"'")+'"'].join(","));
  const blob=new Blob(["\ufeff"+head+"\n"+rows.join("\n")],{type:"text/csv;charset=utf-8"});
- const a=document.createElement("a");
- a.href=URL.createObjectURL(blob);
- a.download="trades_"+H.sym+"_"+TF_NAMES[H.tf]+"_"+H.from+"_"+H.to+".csv";
+ const a=document.createElement("a");a.href=URL.createObjectURL(blob);a.download="test1_rts_2026.csv";
  document.body.appendChild(a);a.click();document.body.removeChild(a);
- setTimeout(()=>URL.revokeObjectURL(a.href),2000);
- setBox("h_runStatus","⬇ CSV выгружен: "+H.trades.length+" сделок.","ok");};
+ setTimeout(()=>URL.revokeObjectURL(a.href),2000);};
 
-// ===== онлайн-агент и бэктест текущих инструментов =====
-function readParams(){return{mult:+document.getElementById("p_mult").value,lookback:+document.getElementById("p_lookback").value,
- rr:+document.getElementById("p_rr").value,stop_mode:document.getElementById("p_stopmode").value,
- fixed_stop:+document.getElementById("p_fixed").value,direction:document.getElementById("p_dir").value,
- breakeven:document.getElementById("p_be").checked,session:document.getElementById("p_sess").checked,
- delta_confirm:document.getElementById("p_delta").checked,max_hold:240};}
-function evalSignal(data,dm,p){
- const n=data.length;if(n<p.lookback+3)return null;
- const i=n-2,c=data[i];
- let s=0;for(let k=i-p.lookback;k<i;k++)s+=data[k].volume;
- if(c.volume<(s/p.lookback)*p.mult)return null;
- let dir=c.close>c.open?"long":"short";
- if(p.direction!=="both"&&dir!==p.direction)return null;
- if(p.delta_confirm){const dv=dm[c.time];if(dv===undefined)return null;
-  if(dir==="long"&&dv<=0)return null;if(dir==="short"&&dv>=0)return null;}
- return{dir,bar:c};}
-async function onlineTick(){
- if(!online.running)return;
- try{
-  const [rc,rd]=await Promise.all([fetch("/api/candles?symbol="+curSymbol+"&tf="+curTf),fetch("/api/delta?symbol="+curSymbol+"&tf="+curTf)]);
-  if(!rc.ok)return;const data=await rc.json();let dl=[];if(rd.ok)dl=await rd.json();
-  const dm={};dl.forEach(d=>dm[d.time]=d.delta);
-  const p=readParams();const n=data.length;if(!n)return;const last=data[n-1];
-  if(online.position){
-   const pos=online.position;let exit=null;
-   if(pos.dir==="long"){
-    if(p.breakeven&&!pos.be&&last.high>=pos.entry+pos.risk){pos.stop=pos.entry;pos.be=true;}
-    if(last.low<=pos.stop)exit=pos.stop;else if(last.high>=pos.target)exit=pos.target;
-   }else{
-    if(p.breakeven&&!pos.be&&last.low<=pos.entry-pos.risk){pos.stop=pos.entry;pos.be=true;}
-    if(last.high>=pos.stop)exit=pos.stop;else if(last.low<=pos.target)exit=pos.target;}
-   if(exit!==null){
-    const r=(pos.dir==="long"?(exit-pos.entry):(pos.entry-exit))/pos.risk;
-    online.marks.push({direction:pos.dir,entry_time:pos.entryTime,entry:pos.entry,stop:pos.stop,target:pos.target,
-     exit_time:last.time,exit_price:exit,result_r:+r.toFixed(2)});
-    if(pos.id)fetch("/api/trades/"+pos.id+"/close",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({exit_price:exit})});
-    online.position=null;
-    setBox("onlineStatus","Позиция закрыта ("+(r>0?"+":"")+r.toFixed(2)+"R). Ждём новый сигнал…","ok");
-    loadChart();}
-   return;}
-  const sig=evalSignal(data,dm,p);
-  if(sig){
-   const entry=last.close;
-   const stop=p.stop_mode==="fixed"&&p.fixed_stop>0?(sig.dir==="long"?entry-p.fixed_stop:entry+p.fixed_stop):(sig.dir==="long"?sig.bar.low:sig.bar.high);
-   const risk=sig.dir==="long"?entry-stop:stop-entry;if(risk<=0)return;
-   const target=sig.dir==="long"?entry+risk*p.rr:entry-risk*p.rr;
-   online.position={dir:sig.dir,entry,stop,target,risk,be:false,entryTime:last.time,id:null};
-   online.marks.push({direction:sig.dir,entry_time:last.time,entry,stop,target,exit_time:null,exit_price:null,result_r:0});
-   const resp=await fetch("/api/trades",{method:"POST",headers:{"Content-Type":"application/json"},
-    body:JSON.stringify({symbol:curSymbol,direction:sig.dir,entry,stop,target,lots:1,point_value:10,note:"онлайн-агент"})});
-   const j=await resp.json();if(j&&j.id)online.position.id=j.id;
-   setBox("onlineStatus","ОТКРЫТА "+(sig.dir==="long"?"ЛОНГ":"ШОРТ")+" @ "+fmtNum(entry)+" | стоп "+fmtNum(stop)+" | тейк "+fmtNum(target),"ok");
-   loadChart();
-  }else setBox("onlineStatus","Агент работает. Сигнала пока нет — ждём перебой объёма.");
- }catch(e){}}
-document.getElementById("onlineStart").onclick=()=>{if(online.running)return;online.running=true;
- document.getElementById("onlinePill").className="pill on";document.getElementById("onlinePill").textContent="работает";
- onlineTick();online.timer=setInterval(onlineTick,15000);};
-document.getElementById("onlineStop").onclick=()=>{online.running=false;if(online.timer)clearInterval(online.timer);online.timer=null;
- document.getElementById("onlinePill").className="pill off";document.getElementById("onlinePill").textContent="остановлен";
- setBox("onlineStatus","Агент остановлен.");};
-
-document.getElementById("btForm").onsubmit=async e=>{
- e.preventDefault();setBox("bt_status","⏳ Считаю…");
- try{
-  const res=await fetch("/api/backtest",{method:"POST",headers:{"Content-Type":"application/json"},
-   body:JSON.stringify({strategy:document.getElementById("b_strategy").value,symbol:document.getElementById("b_symbol").value,
-    tf:+document.getElementById("b_tf").value,from_date:document.getElementById("b_from").value,
-    to_date:document.getElementById("b_to").value,params:readParams()})});
-  const j=await res.json();
-  if(!res.ok){setBox("bt_status","❌ "+(j.error||res.status),"err");return;}
-  backtestTrades=j.trades;backtestMeta={symbol:j.symbol,tf:j.tf};
-  document.getElementById("btResultCard").style.display="";
-  const s=j.stats;
-  document.getElementById("bt_stats").innerHTML="<span>Сделок: <b>"+s.total+"</b></span><span>Winrate: <b>"+s.winrate+"%</b></span><span>PF: <b>"+(s.pf!==null?s.pf:"—")+"</b></span><span>ΣR: <b class='"+(s.total_r>=0?"win":"loss")+"'>"+(s.total_r>=0?"+":"")+s.total_r+"</b></span><span>Баров: <b>"+j.candles_loaded+"</b></span>";
-  const tb=document.querySelector("#btTradesTable tbody");tb.innerHTML="";
-  j.trades.slice(-80).forEach(t=>{tb.innerHTML+="<tr><td>"+fmtTs(t.entry_time,j.tf)+"</td><td>"+(t.direction==="long"?"🟢":"🔴")+"</td><td>"+fmtNum(t.entry)+"</td><td>"+fmtNum(t.stop)+"</td><td>"+fmtNum(t.target)+"</td><td>"+fmtTs(t.exit_time,j.tf)+"</td><td class='"+(t.result_r>0?"win":"loss")+"'>"+(t.result_r>0?"+":"")+t.result_r+"R</td></tr>";});
-  setBox("bt_status","✅ Готово: "+s.total+" сделок.","ok");
-  loadBtHistory();showOnChart();
- }catch(err){setBox("bt_status","❌ "+err,"err");}};
-
-async function loadBtHistory(){
- const res=await fetch("/api/backtest/history");const rows=await res.json();
- const tb=document.querySelector("#btHistory tbody");tb.innerHTML="";
- if(!rows.length){tb.innerHTML='<tr><td colspan="9" style="text-align:center;color:var(--muted)">Запусков ещё не было.</td></tr>';return;}
- rows.forEach(r=>{tb.innerHTML+="<tr><td>"+r.started+"</td><td>"+r.strategy+"</td><td>"+r.symbol+"</td><td>"+TF_NAMES[r.tf]+"</td><td>"+r.period+"</td><td>"+r.total_trades+"</td><td>"+(r.winrate||0).toFixed(0)+"%</td><td>"+(r.pf?r.pf.toFixed(2):"—")+"</td><td class='"+(r.total_pnl>=0?"win":"loss")+"'>"+(r.total_pnl>=0?"+":"")+r.total_pnl.toFixed(1)+"R</td></tr>";});}
-
-function calc(t){const dir=t.direction==="long"?1:-1;const rp=Math.abs(t.entry-t.stop),rw=Math.abs(t.target-t.entry);
- const rr=rp>0?rw/rp:0,riskRub=rp*t.lots*t.point_value;let pnl=null,rM=null;
- if(t.status==="closed"&&t.exit_price!=null){pnl=(t.exit_price-t.entry)*dir*t.lots*t.point_value;rM=rp>0?(t.exit_price-t.entry)*dir/rp:0;}
- return{rr,riskRub,pnl,rM};}
-async function loadTrades(){
- const res=await fetch("/api/trades");const trades=await res.json();
- const tb=document.querySelector("#tradesTable tbody");tb.innerHTML="";
- if(!trades.length)tb.innerHTML='<tr><td colspan="11" style="text-align:center;color:var(--muted)">Журнал пуст. Сделки появятся из онлайн-агента или бэктеста.</td></tr>';
- trades.forEach(t=>{const c=calc(t);
-  const result=t.status==="open"?'<span class="pill on">открыта</span>':'<span class="'+(c.pnl>=0?"win":"loss")+'">'+c.pnl.toFixed(0)+" ₽ ("+c.rM.toFixed(2)+"R)</span>";
+// ---------- journal ----------
+let JROWS=[];
+async function loadJournal(){
+ JROWS=await (await fetch("/api/trades")).json();
+ renderJournal();}
+function renderJournal(){
+ const q=$("j_search").value.trim().toLowerCase(),f=$("j_filter").value,s=$("j_sort").value;
+ let rows=JROWS.filter(t=>{
+  if(q&&!((t.symbol||"").toLowerCase().includes(q)||(t.note||"").toLowerCase().includes(q)))return false;
+  if(f==="open")return t.status==="open";
+  if(f==="closed")return t.status==="closed";
+  if(f==="long")return t.direction==="long";
+  if(f==="short")return t.direction==="short";
+  return true;});
+ if(s==="old")rows=rows.slice().reverse();
+ if(s==="r")rows=rows.slice().sort((a,b)=>(b.result_r||-99)-(a.result_r||-99));
+ const tb=document.querySelector("#j_table tbody");tb.innerHTML="";
+ if(!rows.length){tb.innerHTML='<tr><td colspan="11" style="text-align:center;color:var(--muted)">Сделок нет. Запусти стратегию Тест1 на вкладке «График» — сделки появятся здесь автоматически.</td></tr>';}
+ rows.forEach(t=>{
   const tr=document.createElement("tr");
-  tr.innerHTML="<td>"+t.ts+"</td><td>"+t.symbol+"</td><td>"+(t.direction==="long"?"🟢":"🔴")+"</td><td>"+fmtNum(t.entry)+"</td><td>"+fmtNum(t.stop)+"</td><td>"+fmtNum(t.target)+"</td><td>"+t.lots+"</td><td>1:"+c.rr.toFixed(1)+"</td><td>"+c.riskRub.toFixed(0)+"</td><td>"+result+"</td><td>"+(t.status==="open"?'<button class="ghost mini" onclick="closeTrade('+t.id+')">Закрыть</button> ':"")+'<button class="ghost mini" onclick="delTrade('+t.id+')">✕</button></td>';
+  const r=t.result_r;
+  tr.innerHTML="<td>"+t.ts+"</td><td>"+t.symbol+"</td><td>"+(t.direction==="long"?"🟢 лонг":"🔴 шорт")+"</td>"+
+   "<td>"+fmtNum(t.entry)+"</td><td>"+fmtNum(t.stop)+"</td><td>"+fmtNum(t.target)+"</td>"+
+   "<td>"+(t.exit_price!=null?fmtNum(t.exit_price):"—")+"</td>"+
+   "<td class='"+(r>0?"win":r<0?"loss":"")+"'>"+(r!=null?((r>0?"+":"")+r+"R"):"—")+"</td>"+
+   "<td>"+(t.status==="open"?'<span class="pill on">открыта</span>':'<span class="pill info">закрыта</span>')+"</td>"+
+   "<td style='text-align:left;max-width:280px;overflow:hidden;text-overflow:ellipsis'>"+(t.note||"")+"</td>"+
+   "<td>"+(t.status==="open"?'<button class="ghost mini" data-close="'+t.id+'">Закрыть</button> ':"")+'<button class="danger mini" data-del="'+t.id+'">✕</button></td>';
   tb.appendChild(tr);});
- const closed=trades.filter(t=>t.status==="closed").map(t=>calc(t).pnl);
- const wins=closed.filter(p=>p>0),losses=closed.filter(p=>p<=0);
- const total=closed.reduce((a,b)=>a+b,0),gw=wins.reduce((a,b)=>a+b,0),gl=Math.abs(losses.reduce((a,b)=>a+b,0));
- const pf=gl>0?(gw/gl).toFixed(2):"∞",wr=closed.length?(wins.length/closed.length*100).toFixed(0)+"%":"—";
- document.getElementById("stats").innerHTML="<span>Закрытых: <b>"+closed.length+"</b></span><span>Winrate: <b>"+wr+"</b></span><span>PF: <b>"+pf+"</b></span><span>P&L: <b class='"+(total>=0?"win":"loss")+"'>"+total.toFixed(0)+" ₽</b></span>";}
-async function closeTrade(id){const exit=prompt("Цена выхода:");if(exit===null||exit==="")return;
- await fetch("/api/trades/"+id+"/close",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({exit_price:+exit})});loadTrades();}
-async function delTrade(id){if(!confirm("Удалить сделку?"))return;await fetch("/api/trades/"+id,{method:"DELETE"});loadTrades();}
-
-async function pollWs(){try{const r=await fetch("/api/delta_debug?symbol="+curSymbol);const j=await r.json();
- const el=document.getElementById("wsStatus");
- el.textContent="WS: "+(j.ws_connected?"ok":"off")+" | сделок "+j.trades_received+" | Δ записано "+(j.delta_saved_rows||0);
- el.classList.toggle("bad",!j.ws_connected);}catch(e){}}
+ tb.querySelectorAll("[data-close]").forEach(b=>b.onclick=async()=>{
+  const px=prompt("Цена выхода:");if(!px)return;
+  await fetch("/api/trades/"+b.dataset.close+"/close",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({exit_price:+px})});
+  loadJournal();});
+ tb.querySelectorAll("[data-del]").forEach(b=>b.onclick=async()=>{
+  if(!confirm("Удалить сделку из журнала?"))return;
+  await fetch("/api/trades/"+b.dataset.del,{method:"DELETE"});loadJournal();});
+ const cl=JROWS.filter(t=>t.status==="closed"&&t.result_r!=null);
+ const w=cl.filter(t=>t.result_r>0),sum=cl.reduce((a,t)=>a+t.result_r,0);
+ const gw=w.reduce((a,t)=>a+t.result_r,0),gl=Math.abs(cl.filter(t=>t.result_r<=0).reduce((a,t)=>a+t.result_r,0));
+ $("j_stats").innerHTML="<span>Всего: <b>"+JROWS.length+"</b></span><span>Открытых: <b>"+JROWS.filter(t=>t.status==="open").length+"</b></span>"+
+  "<span>Закрытых: <b>"+cl.length+"</b></span><span>Winrate: <b>"+(cl.length?(w.length/cl.length*100).toFixed(0)+"%":"—")+"</b></span>"+
+  "<span>PF: <b>"+(gl>0?(gw/gl).toFixed(2):"—")+"</b></span><span>ΣR: <b class='"+(sum>=0?"win":"loss")+"'>"+(sum>=0?"+":"")+sum.toFixed(2)+"</b></span>";}
+$("j_search").oninput=renderJournal;
+$("j_filter").onchange=renderJournal;
+$("j_sort").onchange=renderJournal;
+$("j_clear").onclick=async()=>{
+ if(!confirm("Удалить все сделки из журнала?"))return;
+ await fetch("/api/trades/clear",{method:"POST"});loadJournal();};
 
 window.addEventListener("resize",()=>{
  if(curTab==="chart"&&chartData.length)Plotly.Plots.resize("chart");
- if(curTab==="history"&&H.loaded){Plotly.Plots.resize("hchart");if(H.trades.length)Plotly.Plots.resize("hEquity");}});
+ if(curTab==="history"&&H.ready){Plotly.Plots.resize("hchart");if(H.trades.length)Plotly.Plots.resize("hEquity");}});
 
 async function init(){
- try{const m=await (await fetch("/api/meta")).json();SYMBOLS=m.symbols||["RIH7"];HIST=m.history_symbols||{};}catch(e){SYMBOLS=["RIH7"];}
- SYMBOLS.forEach(s=>{sel.appendChild(new Option(s,s));bsel.appendChild(new Option(s,s));});
- Object.keys(HIST).forEach(fam=>{const og=document.createElement("optgroup");og.label=fam;
-  HIST[fam].forEach(s=>og.appendChild(new Option(s,s)));hsel.appendChild(og);});
- if(hsel.querySelector('option[value="RIH6"]'))hsel.value="RIH6";
- curSymbol=SYMBOLS[0];sel.value=curSymbol;
- hPreset();
- loadChart();
- setInterval(pollWs,15000);pollWs();
- setInterval(()=>{if(curTab==="chart"&&document.getElementById("auto").checked)loadChart();},30000);}
+ try{const m=await (await fetch("/api/meta")).json();
+  SYMBOLS=m.symbols||["RIH7"];AGGT=m.agg_tfs||AGGT;AGGN=m.agg_names||AGGN;}
+ catch(e){SYMBOLS=["RIH7"];}
+ SYMBOLS.forEach(s=>$("symbol").appendChild(new Option(s,s)));
+ curSymbol=SYMBOLS[0];$("symbol").value=curSymbol;
+ $("symbol").onchange=()=>{curSymbol=$("symbol").value;loadChart();};
+ buildTfBar();
+ loadChart();pollStatus();
+ setInterval(pollStatus,15000);
+ setInterval(()=>{if(curTab==="chart"&&$("auto").checked)loadChart();},30000);}
 init();
 </script>
 </body>
