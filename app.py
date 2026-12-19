@@ -4,13 +4,14 @@ import json
 import uuid
 import sqlite3
 import threading
+import statistics
 import requests
 import websocket
 from datetime import datetime, timezone, timedelta
 from flask import Flask, request, jsonify
 
 app = Flask(__name__)
-VERSION = "test1-v15"
+VERSION = "test1-v17"
 
 def _load_token():
     t = os.getenv("TOKEN_ALOR", "").strip()
@@ -37,6 +38,8 @@ QUARTERS = [("H", 3), ("M", 6), ("U", 9), ("Z", 12)]
 MSK = timezone(timedelta(hours=3))
 CHART_DAYS = {60: 2, 300: 12, 3600: 40, 14400: 200, 86400: 400}
 STRATEGY = "Тест1"
+EMA_PERIOD = 20
+SAFE_HOLD = 5760
 
 DB_DIR = "/data" if os.path.isdir("/data") else "."
 DB_PATH = os.path.join(DB_DIR, "trades.db")
@@ -96,6 +99,13 @@ def agg(bars, tf):
             cur["high"] = max(cur["high"], b["high"]); cur["low"] = min(cur["low"], b["low"])
             cur["close"] = b["close"]; cur["volume"] += b["volume"]
     return [out[k] for k in sorted(out)]
+
+def ema_series(vals, period):
+    k = 2.0 / (period + 1); out = [None] * len(vals); e = None
+    for i, v in enumerate(vals):
+        e = v if e is None else v * k + e * (1 - k)
+        out[i] = e if i >= period - 1 else None
+    return out
 
 def third_thursday(y, m):
     d = datetime(y, m, 1, tzinfo=MSK)
@@ -349,7 +359,8 @@ def live_candles(sym, tf):
 
 P0 = {"sess_from": "07:20", "sess_to": "22:00", "sess_mult": 1.0, "bar_mult": 2.0, "range_mult": 1.0,
       "close_pct": 15.0, "eng_min": 1, "eng_max": 4, "eng_vol": 0.30, "narrow_r": 0.5, "narrow_m": 3.0,
-      "retest": 12, "buf": 0.0, "r1": 2.0, "r2": 4.0, "reverse": True, "hold": 240}
+      "retest": 12, "buf": 0.0}
+DEF_FILT = {"ex_days": [5, 6], "ex_hours": [13, 14, 15], "max_stop": 110, "adapt_stop": 0.0}
 DEF_MONEY = {"capital": 300000, "risk_pct": 2.0, "point_value": 1.45, "tick": 10, "margin": 15000,
              "broker_fee": 0.1, "exchange_fee": 2.0, "slip": 0,
              "maker_entry": True, "maker_targets": True, "compound": True}
@@ -359,9 +370,19 @@ def mins(s):
         h, m = str(s).strip().split(":"); return int(h) * 60 + int(m)
     except Exception: return None
 
+def parse_int_list(s, default):
+    try:
+        return [int(x) for x in str(s).replace(";", ",").split(",") if x.strip() != ""]
+    except Exception:
+        return list(default)
+
 class Ctx:
-    def __init__(self, cs, p):
+    def __init__(self, cs, p, filt=None):
         self.cs = cs; self.p = p
+        f = dict(DEF_FILT); f.update(filt or {})
+        self.f = f
+        self.ex_days = set(f["ex_days"]); self.ex_hours = set(f["ex_hours"])
+        self.max_stop = float(f["max_stop"]); self.adapt = float(f["adapt_stop"])
         self.sf = mins(p["sess_from"]); self.st = mins(p["sess_to"])
         if self.sf is None: self.sf = 440
         if self.st is None: self.st = 1320
@@ -379,6 +400,9 @@ class Ctx:
         if i < 31: return None
         c = cs[i]; hi = c["high"]; lo = c["low"]; rng = hi - lo
         if rng <= 0: return None
+        dt = datetime.fromtimestamp(c["time"], MSK)
+        if dt.weekday() in self.ex_days: return None
+        if dt.hour in self.ex_hours: return None
         w = cs[i - 30:i]
         av = sum(x["volume"] for x in w) / 30.0
         ar = sum(x["high"] - x["low"] for x in w) / 30.0
@@ -413,12 +437,21 @@ class Ctx:
             if c["close"] >= min(x["open"] for x in seg): return None
             stop = hi + float(p["buf"])
         if not self.ins(c["time"]): return None
+        risk = (hi - lo) / 2.0 + float(p["buf"])
+        if self.max_stop > 0 and risk > self.max_stop: return None
+        if self.adapt > 0:
+            a0 = max(0, i - 240)
+            med = statistics.median([(x["high"] - x["low"]) / 2.0 for x in cs[a0:i]])
+            if risk > self.adapt * med: return None
         return {"i": i, "time": c["time"], "dir": d, "mid": (hi + lo) / 2.0, "stop": stop, "ne": ne}
 
 def _pnl(q, px, entry, d, pv):
     return q * ((px - entry) if d == "long" else (entry - px)) * pv
 
-def backtest(cs, p, money=None):
+def _r(q, px, entry, d, risk):
+    return q * (((px - entry) if d == "long" else (entry - px)) / risk)
+
+def backtest(cs, p, money=None, filt=None):
     M = dict(DEF_MONEY); M.update(money or {})
     cap0 = float(M["capital"]); risk_pct = float(M["risk_pct"])
     pv = float(M["point_value"]); broker = float(M["broker_fee"])
@@ -426,13 +459,13 @@ def backtest(cs, p, money=None):
     margin = float(M["margin"]); comp = bool(M["compound"])
     mk_in = bool(M["maker_entry"]); mk_tg = bool(M["maker_targets"])
     eq = cap0; peak = cap0; maxdd = 0.0; skipped = 0; fees_all = 0.0
-    ctx = Ctx(cs, p); n = len(cs)
-    sigs = []; by = {}
+    ctx = Ctx(cs, p, filt); n = len(cs)
+    ema20 = ema_series([c["close"] for c in cs], EMA_PERIOD)
+    sigs = []
     for i in range(31, n):
         s = ctx.signal(i)
-        if s: sigs.append(s); by[i] = s
-    r1 = float(p["r1"]); r2 = float(p["r2"]); retest = max(1, int(p["retest"]))
-    rev = bool(p["reverse"]); hold = max(1, int(p["hold"]))
+        if s: sigs.append(s)
+    retest = max(1, int(p["retest"]))
     trades = []; until = -1
     for s in sigs:
         i = s["i"]
@@ -459,45 +492,40 @@ def backtest(cs, p, money=None):
             skipped += 1; until = i + retest; continue
         q1 = 0 if qty == 1 else (qty + 1) // 2
         q2 = qty - q1
-        t1 = entry + r1 * risk if d == "long" else entry - r1 * risk
-        t2 = entry + r2 * risk if d == "long" else entry - r2 * risk
         rem1, rem2 = q1, q2
-        cur = stop0; t1ok = False; be = False; fi = ei
+        cur = stop0; t1ok = False; be = False; t1px = None; t2px = None; fi = ei
         gross = 0.0; fees = qty * (broker + (0 if mk_in else exch)); rw = 0.0; ex = []
-        for j in range(ei, min(ei + hold, n)):
-            b = cs[j]
+        for j in range(ei, min(ei + SAFE_HOLD, n)):
+            b = cs[j]; e = ema20[j]
+            if e is None: continue
             hit = (b["low"] <= cur) if d == "long" else (b["high"] >= cur)
             if hit:
                 q = rem1 + rem2
                 if q > 0:
                     gross += _pnl(q, cur, entry, d, pv); fees += q * (broker + exch)
-                    rw += q * (((cur - entry) if d == "long" else (entry - cur)) / risk)
-                    ex.append((q, cur))
+                    rw += _r(q, cur, entry, d, risk); ex.append((q, cur))
                 rem1 = rem2 = 0; fi = j; break
-            t1_hit = (b["high"] >= t1) if d == "long" else (b["low"] <= t1)
-            if t1_hit and not t1ok:
-                t1ok = True
-                if rem1 > 0:
-                    gross += _pnl(rem1, t1, entry, d, pv); fees += rem1 * (broker + (0 if mk_tg else exch))
-                    rw += rem1 * r1; ex.append((rem1, t1)); rem1 = 0
-                cur = entry; be = True
-            t2_hit = (b["high"] >= t2) if d == "long" else (b["low"] <= t2)
-            if rem2 > 0 and t2_hit:
-                gross += _pnl(rem2, t2, entry, d, pv); fees += rem2 * (broker + (0 if mk_tg else exch))
-                rw += rem2 * r2; ex.append((rem2, t2)); rem2 = 0; fi = j; break
-            if rev and j > i and (rem1 + rem2) > 0:
-                rs = by.get(j)
-                if rs and rs["dir"] != d:
-                    q = rem1 + rem2; px = b["close"]
-                    gross += _pnl(q, px, entry, d, pv); fees += q * (broker + exch)
-                    rw += q * (((px - entry) if d == "long" else (entry - px)) / risk)
-                    ex.append((q, px)); rem1 = rem2 = 0; fi = j; break
+            touch = (b["low"] <= e) if d == "long" else (b["high"] >= e)
+            cross = (b["close"] < e) if d == "long" else (b["close"] > e)
+            if not t1ok and touch and rem1 > 0:
+                gross += _pnl(rem1, e, entry, d, pv); fees += rem1 * (broker + (0 if mk_tg else exch))
+                rw += _r(rem1, e, entry, d, risk); ex.append((rem1, e))
+                t1px = e; rem1 = 0; t1ok = True; cur = entry; be = True
+                if cross and rem2 > 0:
+                    gross += _pnl(rem2, b["close"], entry, d, pv); fees += rem2 * (broker + exch)
+                    rw += _r(rem2, b["close"], entry, d, risk); ex.append((rem2, b["close"]))
+                    t2px = b["close"]; rem2 = 0; fi = j; break
+                fi = j; continue
+            if t1ok and cross and rem2 > 0:
+                gross += _pnl(rem2, b["close"], entry, d, pv); fees += rem2 * (broker + exch)
+                rw += _r(rem2, b["close"], entry, d, risk); ex.append((rem2, b["close"]))
+                t2px = b["close"]; rem2 = 0; fi = j; break
             fi = j
         if rem1 + rem2 > 0:
             q = rem1 + rem2; px = cs[fi]["close"]
             gross += _pnl(q, px, entry, d, pv); fees += q * (broker + exch)
-            rw += q * (((px - entry) if d == "long" else (entry - px)) / risk)
-            ex.append((q, px)); rem1 = rem2 = 0
+            rw += _r(q, px, entry, d, risk); ex.append((q, px))
+            rem1 = rem2 = 0
         slip_cost = qty * 2 * slip * pv
         net = gross - fees - slip_cost
         fees_all += fees + slip_cost
@@ -508,10 +536,10 @@ def backtest(cs, p, money=None):
         avg = sum(q * px for q, px in ex) / wsum
         note = "сигнал %s | %d контр. | T1 %s%s" % (
             datetime.fromtimestamp(cs[i]["time"], MSK).strftime("%d.%m.%y %H:%M"), qty,
-            "взят" if (t1ok and q1 > 0) else ("б/у" if t1ok else "нет"), " | б/у" if be else "")
+            "ema" if t1px else "нет", " | б/у" if be else "")
         trades.append({"entry_time": cs[ei]["time"], "entry": round(entry, 6), "stop": round(stop0, 6),
-                       "target": round(t2, 6), "target1": round(t1, 6), "direction": d,
-                       "exit_time": cs[fi]["time"], "exit_price": round(avg, 6),
+                       "target": round(t2px, 6) if t2px else None, "target1": round(t1px, 6) if t1px else None,
+                       "direction": d, "exit_time": cs[fi]["time"], "exit_price": round(avg, 6),
                        "result_r": round(rw / wsum, 2), "bars_held": fi - ei, "note": note,
                        "qty": qty, "pnl_rub": round(net, 2), "fees_rub": round(fees + slip_cost, 2),
                        "risk_rub": round(risk1 * qty, 2), "equity": round(eq, 2)})
@@ -607,8 +635,8 @@ def ensure_hist(force=False):
     if HIST["error"] and not force: return
     threading.Thread(target=hist_job, args=(force,), daemon=True).start()
 
-AG = {"running": False, "symbol": ACTIVE[0], "tf": 300, "p": dict(P0), "cursor": 0,
-      "pending": None, "pos": None, "log": [], "opened": 0, "closed": 0, "error": None}
+AG = {"running": False, "symbol": ACTIVE[0], "tf": 300, "p": dict(P0), "filt": dict(DEF_FILT),
+      "cursor": 0, "pending": None, "pos": None, "log": [], "opened": 0, "closed": 0, "error": None}
 
 def ag_money():
     try: return json.loads(setting("money") or "{}")
@@ -642,7 +670,7 @@ def ag_close(px, ts, why):
     net = q["pnl"] - q["fees"]
     r = net / q["risk_rub"] if q["risk_rub"] else 0
     note = "Тест1 · онлайн · %d контр. · %s · T1 %s%s · %.2fR · %.0f ₽" % (
-        q["qty"], why, "взят" if q["t1hit"] else "б/у", " · б/у" if q["be"] else "", r, net)
+        q["qty"], why, "ema" if q["t1hit"] else "нет", " · б/у" if q["be"] else "", r, net)
     if q.get("jid"): journal_close(q["jid"], round(px, 6), round(r, 2), note, round(net, 2))
     AG["closed"] += 1
     ag_log("закрыта %s @ %s (%.2fR, %.0f ₽, %s)" % (q["dir"], round(px, 2), r, net, why))
@@ -656,7 +684,8 @@ def ag_step():
     cap = float(M["capital"]); rp = float(M["risk_pct"]); margin = float(M["margin"])
     cs = live_candles(sym, tf)
     if len(cs) < 60: return
-    ctx = Ctx(cs, p)
+    ctx = Ctx(cs, p, AG["filt"])
+    ema20 = ema_series([c["close"] for c in cs], EMA_PERIOD)
     sig = {}
     for i in range(max(31, len(cs) - 400), len(cs) - 1):
         s = ctx.signal(i)
@@ -668,36 +697,30 @@ def ag_step():
             if c["time"] > AG["cursor"]: start = i; found = True; break
         if not found: return
     start = max(start, 32)
-    r1 = float(p["r1"]); r2 = float(p["r2"]); retest = max(1, int(p["retest"]))
+    retest = max(1, int(p["retest"]))
     for i in range(start, len(cs) - 1):
-        b = cs[i]; prev_t = cs[i - 1]["time"]
+        b = cs[i]; prev_t = cs[i - 1]["time"]; e = ema20[i]
         q = AG["pos"]
-        if q:
+        if q and e is not None:
             hit = (b["low"] <= q["stop"]) if q["dir"] == "long" else (b["high"] >= q["stop"])
             if hit:
                 ag_close(q["stop"], b["time"], "б/у" if q["be"] else "стоп")
             else:
-                t1_hit = (b["high"] >= q["t1"]) if q["dir"] == "long" else (b["low"] <= q["t1"])
-                if t1_hit and not q["t1hit"]:
-                    q["t1hit"] = True
-                    if q["q1"] > 0:
-                        q["pnl"] += _pnl(q["q1"], q["t1"], q["entry"], q["dir"], pv)
-                        q["fees"] += q["q1"] * (broker + (0 if mk_tg else exch))
-                        q["q1"] = 0
-                        ag_log("T1 2R взят частью, стоп в б/у")
-                    else:
-                        ag_log("2R достигнут: 1 контракт — только перенос в б/у")
-                    q["stop"] = q["entry"]; q["be"] = True
-                t2_hit = (b["high"] >= q["t2"]) if q["dir"] == "long" else (b["low"] <= q["t2"])
-                if q["q2"] > 0 and t2_hit:
-                    q["pnl"] += _pnl(q["q2"], q["t2"], q["entry"], q["dir"], pv)
-                    q["fees"] += q["q2"] * (broker + (0 if mk_tg else exch))
-                    q["q2"] = 0
-                    ag_close(q["t2"], b["time"], "тейк 4R")
-                elif p["reverse"]:
-                    rs = sig.get(prev_t)
-                    if rs and rs["dir"] != q["dir"]:
-                        ag_close(b["close"], b["time"], "обратный сигнал")
+                touch = (b["low"] <= e) if q["dir"] == "long" else (b["high"] >= e)
+                cross = (b["close"] < e) if q["dir"] == "long" else (b["close"] > e)
+                if not q["t1hit"] and touch and q["q1"] > 0:
+                    q["pnl"] += _pnl(q["q1"], e, q["entry"], q["dir"], pv)
+                    q["fees"] += q["q1"] * (broker + (0 if mk_tg else exch))
+                    q["q1"] = 0; q["t1hit"] = True; q["stop"] = q["entry"]; q["be"] = True
+                    ag_log("T1: касание EMA20 @ %s, стоп в б/у" % round(e, 1))
+                    if cross and q["q2"] > 0:
+                        q["pnl"] += _pnl(q["q2"], b["close"], q["entry"], q["dir"], pv)
+                        q["fees"] += q["q2"] * (broker + exch); q["q2"] = 0
+                        ag_close(b["close"], b["time"], "закрепление за EMA20")
+                elif q["t1hit"] and cross and q["q2"] > 0:
+                    q["pnl"] += _pnl(q["q2"], b["close"], q["entry"], q["dir"], pv)
+                    q["fees"] += q["q2"] * (broker + exch); q["q2"] = 0
+                    ag_close(b["close"], b["time"], "закрепление за EMA20")
         if not AG["pos"]:
             pd = AG["pending"]
             if pd:
@@ -714,12 +737,10 @@ def ag_step():
                     if risk > 0 and qty >= 1:
                         q1 = 0 if qty == 1 else (qty + 1) // 2
                         q2 = qty - q1
-                        t1 = entry + r1 * risk if pd["dir"] == "long" else entry - r1 * risk
-                        t2 = entry + r2 * risk if pd["dir"] == "long" else entry - r2 * risk
-                        jid = journal_open(sym, pd["dir"], round(entry, 6), round(stop, 6), round(t2, 6),
-                                           "Тест1 · онлайн · %d контр. · вход по тесту середины" % qty, qty)
-                        AG["pos"] = {"dir": pd["dir"], "entry": entry, "stop": stop, "t1": t1, "t2": t2,
-                                     "risk": risk, "qty": qty, "q1": q1, "q2": q2, "pnl": 0.0,
+                        jid = journal_open(sym, pd["dir"], round(entry, 6), round(stop, 6), 0,
+                                           "Тест1 · онлайн · %d контр. · вход по тесту середины · выход по EMA20" % qty, qty)
+                        AG["pos"] = {"dir": pd["dir"], "entry": entry, "stop": stop, "risk": risk,
+                                     "qty": qty, "q1": q1, "q2": q2, "pnl": 0.0,
                                      "fees": qty * (broker + (0 if mk_in else exch)),
                                      "risk_rub": risk1 * qty, "t1hit": False, "be": False,
                                      "jid": jid, "time": b["time"]}
@@ -757,7 +778,8 @@ def api_version():
 @app.route("/api/meta")
 def meta():
     return jsonify({"symbols": ACTIVE, "tf_names": TF_NAMES, "agg_tfs": AGG_TFS, "agg_names": AGG_NAMES,
-                    "strategy": STRATEGY, "params": P0, "money": DEF_MONEY, "version": VERSION})
+                    "strategy": STRATEGY, "money": DEF_MONEY, "filters": DEF_FILT, "ema": EMA_PERIOD,
+                    "version": VERSION})
 
 @app.route("/api/focus", methods=["POST"])
 def focus():
@@ -793,8 +815,8 @@ def status():
     q = AG["pos"]
     pos = None
     if q:
-        pos = {"dir": q["dir"], "entry": q["entry"], "stop": q["stop"], "t1": q["t1"], "t2": q["t2"],
-               "be": q["be"], "t1hit": q["t1hit"], "qty": q["qty"],
+        pos = {"dir": q["dir"], "entry": q["entry"], "stop": q["stop"], "be": q["be"],
+               "t1hit": q["t1hit"], "qty": q["qty"],
                "pnl": round(q["pnl"] - q["fees"], 0),
                "real": round((q["pnl"] - q["fees"]) / q["risk_rub"], 2) if q["risk_rub"] else 0}
     return jsonify({"ws": WSOK["connected"], "trades": n, "saved": WSOK["saved"],
@@ -833,24 +855,33 @@ def history_run():
     if not HIST["ready"] or not HIST["data"]:
         return jsonify({"error": "история ещё не загружена"}), 400
     d = request.get_json(force=True)
-    p = dict(P0); p.update(d.get("params", {}))
+    p = dict(P0)
     M = dict(DEF_MONEY); M.update(d.get("money", {}))
-    setting("money", json.dumps(M))
-    res = backtest(HIST["data"]["candles"], p, M)
+    F = dict(DEF_FILT)
+    fr = d.get("filters", {})
+    F.update({k: v for k, v in fr.items() if k in ("max_stop", "adapt_stop")})
+    F["ex_days"] = parse_int_list(fr.get("ex_days", F["ex_days"]), DEF_FILT["ex_days"])
+    F["ex_hours"] = parse_int_list(fr.get("ex_hours", F["ex_hours"]), DEF_FILT["ex_hours"])
+    setting("money", json.dumps(M)); setting("filters", json.dumps(F))
+    res = backtest(HIST["data"]["candles"], p, M, F)
     return jsonify({"trades": res["trades"], "stats": stats_of(res["trades"]),
                     "money": res["money"], "bars": len(HIST["data"]["candles"]), "strategy": STRATEGY})
 
 @app.route("/api/agent/start", methods=["POST"])
 def agent_start():
     d = request.get_json(force=True)
-    p = dict(P0); p.update(d.get("params", {}))
     M = dict(DEF_MONEY); M.update(d.get("money", {}))
-    setting("money", json.dumps(M))
+    F = dict(DEF_FILT)
+    fr = d.get("filters", {})
+    F.update({k: v for k, v in fr.items() if k in ("max_stop", "adapt_stop")})
+    F["ex_days"] = parse_int_list(fr.get("ex_days", F["ex_days"]), DEF_FILT["ex_days"])
+    F["ex_hours"] = parse_int_list(fr.get("ex_hours", F["ex_hours"]), DEF_FILT["ex_hours"])
+    setting("money", json.dumps(M)); setting("filters", json.dumps(F))
     sym = d.get("symbol") if d.get("symbol") in ACTIVE else FOCUS["symbol"]
-    AG.update(running=True, symbol=sym, tf=300, p=p, cursor=0, pending=None, pos=None,
+    AG.update(running=True, symbol=sym, tf=300, p=dict(P0), filt=F, cursor=0, pending=None, pos=None,
               opened=0, closed=0, error=None)
     AG["log"] = []
-    ag_log("стратегия Тест1 запущена на %s (5м)" % sym)
+    ag_log("Тест1 запущена на %s (5м) · выходные и обед выкл · выход по EMA20" % sym)
     return jsonify({"ok": True})
 
 @app.route("/api/agent/stop", methods=["POST"])
@@ -897,7 +928,7 @@ APP_HTML = r"""<!DOCTYPE html>
     --paper:#fff; --surface:#fbfbfa; --sunken:#f2f2ef; --line:#c9c9c9; --grid:#ececec;
     --ink:#000; --muted:#5a5a5a; --chrome:#0b0b0d; --chrome2:#17171a; --chrome-line:#2c2c31; --chrome-ink:#f2f2f2;
     --up:#1e9e3e; --dn:#e02020; --accent:#2f9e44; --accent-hi:#37b451; --info:#1f77b4; --warn:#c8860d; --violet:#6c4bd8;
-    --up-soft:#e5f6e9; --dn-soft:#fdeaea; --info-soft:#e8f1fb; --warn-soft:#fdf3e2;
+    --up-soft:#e5f6e9; --dn-soft:#fdeaea; --info-soft:#e8f1fb; --warn-soft:#fdf3e2; --violet-soft:#efeafc;
   }
   *{box-sizing:border-box}
   html,body{height:100%}
@@ -924,18 +955,31 @@ APP_HTML = r"""<!DOCTYPE html>
   header input[type=checkbox]{accent-color:var(--accent)}
   #info{margin-left:auto;color:#e8e8e8;font-size:12px;font-variant-numeric:tabular-nums}
   .strip{display:flex;flex-wrap:wrap;gap:10px;align-items:center;padding:8px 10px;background:linear-gradient(90deg,#101014,#17171a 60%,#101014);border-bottom:1px solid #000}
-  .strip .grp{display:flex;align-items:center;gap:5px}
-  .strip .grp span{color:#9a9a9a;font-size:11px;white-space:nowrap}
-  .strip input,.strip select{width:74px;padding:4px 6px;font-size:11px}
-  .strip input[type=time]{width:88px}
   .strip .go{background:var(--accent);border-color:var(--accent);color:#fff;font-weight:700;padding:6px 14px;cursor:pointer}
   .strip .go:hover{background:var(--accent-hi)}
   .strip .stop{background:#2a1618;border-color:#5a2b2b;color:#ff9d9d;cursor:pointer;padding:6px 12px}
   .strip .tagname{color:#fff;font-weight:700;font-size:12px;padding:3px 9px;border:1px solid var(--accent);border-radius:11px;background:rgba(47,158,68,.16)}
+  .strip .rule{color:#9a9a9a;font-size:11px}
   #chartWrap{position:relative;background:#fff}
-  #chart{width:100%;height:calc(100vh - 150px);min-height:360px}
+  #chart{width:100%;height:calc(100vh - 120px);min-height:360px}
   .cross{position:absolute;inset:0;width:100%;height:100%;pointer-events:none;z-index:5}
   .ch-badge{position:absolute;pointer-events:none;z-index:6;background:#000;color:#fff;font-size:11px;padding:2px 6px;border-radius:2px;white-space:nowrap;display:none;font-variant-numeric:tabular-nums}
+  .fsbtn{position:absolute;right:8px;bottom:8px;z-index:20;width:34px;height:34px;border-radius:9px;
+   background:linear-gradient(160deg,#1b1b20,#0b0b0d);color:#f2f2f2;border:1px solid var(--chrome-line);
+   cursor:pointer;font-size:15px;line-height:1;display:flex;align-items:center;justify-content:center;
+   box-shadow:0 3px 10px rgba(0,0,0,.35);transition:transform .12s,border-color .15s,color .15s}
+  .fsbtn:hover{border-color:var(--accent);color:var(--accent-hi);transform:scale(1.06)}
+  .fsbtn:active{transform:scale(.94)}
+  .axzone{position:absolute;z-index:14;background:transparent;transition:background .15s}
+  .axzone:hover{background:rgba(47,158,68,.09)}
+  .axzone.x{left:8px;right:78px;bottom:0;height:30px;cursor:ew-resize}
+  .axzone.y{right:0;width:78px;top:26px;bottom:30px;cursor:ns-resize}
+  #chartWrap:fullscreen,#chartWrap.maximized{background:#fff}
+  #chartWrap:fullscreen #chart,#chartWrap.maximized #chart{height:100vh!important}
+  .chartBox:fullscreen #hchart,.chartBox.maximized #hchart{height:100vh!important}
+  .chartBox:fullscreen,.chartBox.maximized{border:0;border-radius:0}
+  .maximized{position:fixed!important;inset:0!important;z-index:300;margin:0!important}
+  body.noscroll{overflow:hidden}
   .wrap{padding:14px;max-width:1360px;margin:0 auto}
   .card{background:var(--paper);border:1px solid var(--line);border-radius:7px;padding:14px;margin-bottom:14px;box-shadow:0 1px 2px rgba(0,0,0,.06)}
   .card h3{margin:0 0 10px;font-size:14px;border-left:3px solid var(--accent);padding-left:8px;display:flex;align-items:center;gap:8px;flex-wrap:wrap}
@@ -961,7 +1005,7 @@ APP_HTML = r"""<!DOCTYPE html>
   .stats{display:flex;flex-wrap:wrap;gap:12px;font-size:13px}
   .stats span{background:var(--surface);border:1px solid var(--line);border-radius:6px;padding:6px 10px}
   .stats b{font-size:15px}
-  .grid-params{display:grid;grid-template-columns:repeat(auto-fit,minmax(146px,1fr));gap:10px;margin-top:10px}
+  .grid-params{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px;margin-top:10px}
   .grid-params label{display:flex;flex-direction:column;gap:3px;font-size:12px;color:var(--muted)}
   .grid-params input,.grid-params select{background:#fff;color:#000;border:1px solid var(--line)}
   .grid-params label.chk{flex-direction:row;align-items:center;gap:6px;color:#000}
@@ -977,6 +1021,7 @@ APP_HTML = r"""<!DOCTYPE html>
   .pill.off{background:var(--dn-soft);color:var(--dn);border:1px solid var(--dn)}
   .pill.info{background:var(--info-soft);color:var(--info);border:1px solid var(--info)}
   .pill.warn{background:var(--warn-soft);color:var(--warn);border:1px solid var(--warn)}
+  .pill.violet{background:var(--violet-soft);color:var(--violet);border:1px solid var(--violet)}
   .note{font-size:11px;color:var(--muted);margin-top:6px;line-height:1.55}
   .chartBox{position:relative;background:#fff;border:1px solid var(--line);border-radius:6px;overflow:hidden;margin-top:10px}
   #hchart{width:100%;height:62vh;min-height:400px}
@@ -997,10 +1042,9 @@ APP_HTML = r"""<!DOCTYPE html>
   .empty b{display:block;color:var(--ink);font-size:15px;margin-bottom:6px}
   @media (max-width:760px){
     nav{flex-wrap:wrap} nav .status{width:100%;order:9}
-    #chart{height:calc(100vh - 230px)}
+    #chart{height:calc(100vh - 200px)}
     #hchart{height:54vh;min-height:320px}
     .stats span{flex:1 1 44%}
-    .strip input,.strip select{width:64px}
   }
 </style>
 </head>
@@ -1031,14 +1075,7 @@ APP_HTML = r"""<!DOCTYPE html>
   <button class="go" id="agStart">▶ Запустить стратегию</button>
   <button class="stop" id="agStop">■ Стоп</button>
   <span class="pill off" id="agPill">остановлена</span>
-  <div class="grp"><span>объём×</span><input type="number" id="a_bar" step="0.1" value="2"></div>
-  <div class="grp"><span>закрытие%</span><input type="number" id="a_close" step="1" value="15"></div>
-  <div class="grp"><span>погл. доля</span><input type="number" id="a_eng" step="0.05" value="0.3"></div>
-  <div class="grp"><span>тест, баров</span><input type="number" id="a_retest" value="12"></div>
-  <div class="grp"><span>T1 R</span><input type="number" id="a_r1" step="0.5" value="2"></div>
-  <div class="grp"><span>T2 R</span><input type="number" id="a_r2" step="0.5" value="4"></div>
-  <div class="grp"><span>сессия</span><input type="time" id="a_from" value="07:20"><input type="time" id="a_to" value="22:00"></div>
-  <div class="grp"><span>обратный выход</span><input type="checkbox" id="a_rev" checked style="width:auto"></div>
+  <span class="rule">выход: стоп → касание EMA20 (50%) → закрепление за EMA20 (остаток) · сб/вс и 13–15 МСК выключены</span>
 </div>
 
 <div id="chartWrap">
@@ -1048,6 +1085,9 @@ APP_HTML = r"""<!DOCTYPE html>
     <line id="chH" stroke="#000" stroke-width="1" stroke-dasharray="4,3" visibility="hidden"></line>
   </svg>
   <div class="ch-badge" id="chPrice"></div><div class="ch-badge" id="chTime"></div>
+  <div class="axzone x" id="axX" title="Тяни влево-вправо — масштаб времени. Двойной клик — весь диапазон"></div>
+  <div class="axzone y" id="axY" title="Тяни вверх-вниз — масштаб шкалы. Двойной клик — автоскейл"></div>
+  <button class="fsbtn" id="fsChart" title="Во весь экран">⛶</button>
 </div>
 
 <div id="agentPanel" class="wrap" style="padding-top:10px">
@@ -1060,32 +1100,20 @@ APP_HTML = r"""<!DOCTYPE html>
 
 <div id="historyWrap" class="wrap" style="display:none">
   <div class="card">
-    <h3>Стратегия Тест1 · параметры <span class="tag" id="h_runTag">не запущена</span></h3>
+    <h3>Стратегия Тест1 <span class="tag" id="h_runTag">не запущена</span> <span class="pill violet">EMA20 · сб/вс и обед выкл</span></h3>
     <div class="row">
       <button class="run" id="h_run">▶ Запуск</button>
       <button class="ghost" id="h_clear">Убрать сделки</button>
-      <label style="display:flex;gap:6px;align-items:center;font-size:12px;cursor:pointer"><input type="checkbox" id="h_auto" checked> авто-пересчёт при изменении параметров</label>
-      <span class="note" style="margin:0">Сигналы считаются на 5 минутках. ТФ графика можно менять — сделки останутся на своих местах.</span>
+      <label style="display:flex;gap:6px;align-items:center;font-size:12px;cursor:pointer"><input type="checkbox" id="h_auto" checked> авто-пересчёт при изменении фильтров и капитала</label>
     </div>
+    <h3 style="margin-top:14px">Фильтры</h3>
     <div class="grid-params">
-      <label>Сессия с (МСК)<input type="time" id="p_from" value="07:20"></label>
-      <label>Сессия по (МСК)<input type="time" id="p_to" value="22:00"></label>
-      <label>Объём &gt; ср. 2 сессий ×<input type="number" id="p_sess" step="0.1" value="1"></label>
-      <label>Объём &gt; ср. 30 баров ×<input type="number" id="p_bar" step="0.1" value="2"></label>
-      <label>Размер бара &gt; ср. 30 ×<input type="number" id="p_range" step="0.1" value="1"></label>
-      <label>Закрытие в крайних, %<input type="number" id="p_close" step="1" value="15"></label>
-      <label>Поглощение, мин баров<input type="number" id="p_emin" value="1"></label>
-      <label>Поглощение, макс баров<input type="number" id="p_emax" value="4"></label>
-      <label>Объём поглощения, доля<input type="number" id="p_evol" step="0.05" value="0.3"></label>
-      <label>Узкий бар: диапазон &lt;<input type="number" id="p_nr" step="0.1" value="0.5"></label>
-      <label>Узкий бар: множитель ×<input type="number" id="p_nm" step="0.5" value="3"></label>
-      <label>Окно теста середины<input type="number" id="p_retest" value="12"></label>
-      <label>Отступ стопа, пункты<input type="number" id="p_buf" step="0.01" value="0"></label>
-      <label>Тейк 1 (R), 50%<input type="number" id="p_r1" step="0.5" value="2"></label>
-      <label>Тейк 2 (R), остаток<input type="number" id="p_r2" step="0.5" value="4"></label>
-      <label>Макс. удержание, баров<input type="number" id="p_hold" value="240"></label>
-      <label class="chk"><input type="checkbox" id="p_rev" checked> выход по обратному сигналу</label>
+      <label>Дни-исключения (0=Пн…6=Вс)<input type="text" id="f_days" value="5,6"></label>
+      <label>Часы-исключения (МСК)<input type="text" id="f_hours" value="13,14,15"></label>
+      <label>Макс. стоп, пунктов (0=выкл)<input type="number" id="f_maxstop" step="5" value="110"></label>
+      <label>Макс. стоп × медианы 240 (0=выкл)<input type="number" id="f_adapt" step="0.1" value="0"></label>
     </div>
+    <div class="note">Сигналы стратегии зафиксированы и не редактируются: перебой объёма, поглощение 1–4 баров, вход на тесте середины, стоп за экстремум. Выход: пока цена выше EMA20 (лонг) — держим; 50% на касании EMA20 и стоп в б/у; остаток когда цена закрылась за EMA20.</div>
     <h3 style="margin-top:14px">Капитал и риск <span class="tag">RTS: пункт ≈ 1,45 ₽, шаг 10 п. — уточни у брокера</span></h3>
     <div class="grid-params">
       <label>Капитал, ₽<input type="number" id="m_cap" step="1000" value="300000"></label>
@@ -1100,7 +1128,6 @@ APP_HTML = r"""<!DOCTYPE html>
       <label class="chk"><input type="checkbox" id="m_mktg" checked> тейки мейкером (сбор 0)</label>
       <label class="chk"><input type="checkbox" id="m_comp" checked> сложный процент</label>
     </div>
-    <div class="note">Контракты = капитал × риск% ÷ (стоп в пунктах × стоимость пункта), с проверкой ГО. Нечётное количество — первая часть округляется вверх. При 1 контракте на 2R только перенос в б/у, выход целиком на 4R.</div>
   </div>
 
   <div class="card">
@@ -1117,23 +1144,29 @@ APP_HTML = r"""<!DOCTYPE html>
     </div>
     <div class="toggleline">
       <label><input type="checkbox" id="h_showRolls" checked> линии склейки контрактов</label>
+      <label><input type="checkbox" id="h_showEma" checked> EMA20</label>
       <label><input type="checkbox" id="h_showAll" checked> все сделки на графике</label>
       <label><input type="checkbox" id="h_zoomSel" checked> приближать к выбранной сделке</label>
+      <label><input type="checkbox" id="h_labels" checked> подписи ТВХ / ВЫХ</label>
       <button class="ghost mini" id="h_csv">⬇ CSV сделок</button>
     </div>
     <div class="prog"><i id="h_prog"></i></div>
     <div class="box" id="h_status">Загружаю историю RTS за 2026 год…</div>
-    <div class="chartBox">
+    <div class="chartBox" id="hBox">
       <div id="hchart"></div>
       <svg class="cross" id="hcross">
         <line id="hchV" stroke="#000" stroke-width="1" stroke-dasharray="4,3" visibility="hidden"></line>
         <line id="hchH" stroke="#000" stroke-width="1" stroke-dasharray="4,3" visibility="hidden"></line>
       </svg>
       <div class="ch-badge" id="hchPrice"></div><div class="ch-badge" id="hchTime"></div>
+      <div class="axzone x" id="haxX" title="Тяни влево-вправо — масштаб времени. Двойной клик — весь год"></div>
+      <div class="axzone y" id="haxY" title="Тяни вверх-вниз — масштаб шкалы. Двойной клик — автоскейл"></div>
+      <button class="fsbtn" id="fsHist" title="Во весь экран">⛶</button>
       <div class="empty" id="h_empty"><b>Идёт загрузка</b>Первый раз история качается с брокера, дальше хранится локально и открывается мгновенно.</div>
     </div>
     <div class="legend">
       <span><i class="sw" style="background:#000"></i>бары / объём</span>
+      <span><i class="sw" style="background:var(--violet)"></i>EMA20</span>
       <span><i class="sw" style="background:var(--up)"></i>Long / прибыль</span>
       <span><i class="sw" style="background:var(--dn)"></i>Short / убыток</span>
       <span><i class="sw" style="background:var(--warn)"></i>склейка / стоп</span>
@@ -1149,7 +1182,7 @@ APP_HTML = r"""<!DOCTYPE html>
     <div id="hEquityRub" style="margin-top:12px"></div>
     <div id="hEquity" style="margin-top:12px"></div>
     <div class="scroll" style="margin-top:12px">
-      <table id="h_trades"><thead><tr><th>#</th><th>Вход</th><th>Напр.</th><th>Цена</th><th>Стоп</th><th>T1</th><th>T2</th><th>Выход</th><th>Баров</th><th>Контр.</th><th>₽</th><th>R</th></tr></thead><tbody></tbody></table>
+      <table id="h_trades"><thead><tr><th>#</th><th>Вход</th><th>Напр.</th><th>Цена</th><th>Стоп</th><th>T1 EMA</th><th>T2 EMA</th><th>Выход</th><th>Баров</th><th>Контр.</th><th>₽</th><th>R</th></tr></thead><tbody></tbody></table>
     </div>
   </div>
 </div>
@@ -1171,7 +1204,7 @@ APP_HTML = r"""<!DOCTYPE html>
       <button class="danger mini" id="j_clear">Очистить журнал</button>
     </div>
     <div class="scroll" style="max-height:520px">
-      <table id="j_table"><thead><tr><th>Дата</th><th>Инстр.</th><th>Напр.</th><th>Вход</th><th>Стоп</th><th>Тейк</th><th>Выход</th><th>Контр.</th><th>₽</th><th>R</th><th>Статус</th><th>Заметка</th><th></th></tr></thead><tbody></tbody></table>
+      <table id="j_table"><thead><tr><th>Дата</th><th>Инстр.</th><th>Напр.</th><th>Вход</th><th>Стоп</th><th>Выход</th><th>Контр.</th><th>₽</th><th>R</th><th>Статус</th><th>Заметка</th><th></th></tr></thead><tbody></tbody></table>
     </div>
   </div>
 </div>
@@ -1179,18 +1212,18 @@ APP_HTML = r"""<!DOCTYPE html>
 <script>
 const $=id=>document.getElementById(id);
 const T=(id,v)=>{const e=document.getElementById(id);if(e)e.textContent=v;};
-const UP="#1e9e3e",DN="#e02020",INK="#000",ACCENT="#2f9e44",INFO="#1f77b4",WARN="#c8860d";
+const UP="#1e9e3e",DN="#e02020",INK="#000",ACCENT="#2f9e44",INFO="#1f77b4",WARN="#c8860d",VIOLET="#6c4bd8";
 const TFN={60:"1м",300:"5м",3600:"1ч",14400:"4ч",86400:"1д"};
 const CFG={responsive:true,displayModeBar:false,scrollZoom:true,doubleClick:"reset"};
 const MAXVIEW=2500,WINPAD=500;
 let AGGN={300:"5м",900:"15м",1800:"30м",3600:"1ч",14400:"4ч",86400:"1д"},AGGT=[300,900,1800,3600,14400,86400];
 let SYMBOLS=[],curSymbol="RIH7",curTf=300,curType="ohlc",curTab="chart";
-let chartData=[],chartLabels=[],chartDelta=[],agentMarks=[],agentPos=null;
+let chartData=[],chartLabels=[],chartDelta=[],chartEma=[];
 let mainAttached=false,histAttached=false,rangeLock=false,hRebuildT=null;
 let sound=true,audioCtx=null,lastOpened=0,lastClosed=0;
 let H_RUN=false,H_AUTO_T=null,JROWS=[];
-const H={ready:false,base:[],rolls:[],contracts:[],tf:3600,data:[],labels:[],deltaBase:{},deltaAgg:{},
-         view:null,win:null,sd:[],sl:[],sdelta:[],sidx:{},baseCount:3,overlayIdx:[],
+const H={ready:false,base:[],rolls:[],contracts:[],tf:3600,data:[],labels:[],deltaBase:{},deltaAgg:{},ema:[],
+         view:null,win:null,sd:[],sl:[],sdelta:[],sema:[],sidx:{},baseCount:3,overlayIdx:[],
          trades:[],stats:null,money:null,selected:-1,from:"",to:"",poll:null};
 
 function beep(kind){
@@ -1228,6 +1261,10 @@ function fmtNum(v){if(v==null||isNaN(v))return "—";
 function money(v){return Math.round(v).toLocaleString("ru-RU");}
 function setBox(id,t,k){const e=$(id);if(!e)return;e.className="box"+(k?" "+k:"");e.textContent=t;}
 function bucket(t,tf){return tf>=86400?Math.floor((t+10800)/86400)*86400-10800:Math.floor(t/tf)*tf;}
+function emaJS(vals,period){
+ const k=2/(period+1),out=new Array(vals.length).fill(null);let e=null;
+ for(let i=0;i<vals.length;i++){e=(e===null)?vals[i]:vals[i]*k+e*(1-k);if(i>=period-1)out[i]=e;}
+ return out;}
 
 function aggregate(bars,tf){
  if(tf===300)return bars;
@@ -1265,6 +1302,9 @@ function baseTraces(data,labels,delta,type,name){
    type:type,increasing:{line:{color:INK,width:1}},decreasing:{line:{color:INK,width:1}},xaxis:"x",yaxis:"y",name:name,hoverinfo:"skip"},
   {x:labels,y:data.map(c=>c.volume),type:"bar",marker:{color:"#111"},xaxis:"x",yaxis:"y2",name:"Volume",hoverinfo:"skip"},
   {x:labels,y:delta,type:"bar",marker:{color:delta.map(v=>v==null?"#ddd":(v>=0?UP:DN))},xaxis:"x",yaxis:"y3",name:"Delta",hoverinfo:"skip"}];}
+
+function emaTrace(labels,ema){
+ return {x:labels,y:ema,type:"scatter",mode:"lines",line:{color:VIOLET,width:1.3},xaxis:"x",yaxis:"y",name:"EMA20",hoverinfo:"skip"};}
 
 function baseDecor(data,labels,delta,title){
  const shapes=[],annotations=[];
@@ -1306,6 +1346,31 @@ function marksTraces(list,labels,data,tf,prefix){
  if(E.length)out.push({type:"scatter",mode:"markers",x:E.map(t=>labels[at(t.exit_time)]),y:E.map(t=>t.exit_price),
   marker:{symbol:"x",size:10,color:E.map(t=>t.result_r>0?UP:DN),line:{color:INK,width:1}},name:"Выход",hoverinfo:"text",
   text:E.map(t=>"Выход "+fmtNum(t.exit_price)+" ("+(t.result_r>0?"+":"")+t.result_r+"R)")});
+ return out;}
+
+function tradeLabels(list,labels,data,tf,selIdx,maxN,lo,hi){
+ const idx={};data.forEach((c,i)=>{idx[c.time]=i;});
+ let vis=[];
+ list.forEach((t,i)=>{const ei=idx[bucket(t.entry_time,tf)];
+  if(ei===undefined)return;
+  if(lo!=null&&hi!=null&&(ei<lo||ei>hi))return;
+  vis.push({t,i,ei});});
+ if(maxN&&vis.length>maxN)vis=vis.filter(o=>o.i===selIdx);
+ const out=[];
+ vis.forEach(o=>{
+  const t=o.t,sel=(o.i===selIdx),col=t.direction==="long"?UP:DN;
+  out.push({xref:"x",x:labels[o.ei],yref:"y",y:t.entry,xanchor:"left",yanchor:"bottom",yshift:12,
+   text:(sel?"#"+(o.i+1)+" ":"")+"ТВХ "+fmtNum(t.entry),showarrow:false,
+   font:{size:10,color:col},bgcolor:"#fff",bordercolor:col,borderwidth:1,borderpad:2});
+  if(t.exit_time!=null){
+   const xi=idx[bucket(t.exit_time,tf)];
+   if(xi!==undefined){
+    const c2=(t.result_r||0)>0?UP:DN;
+    out.push({xref:"x",x:labels[xi],yref:"y",y:t.exit_price,xanchor:"left",yanchor:"top",yshift:-12,
+     text:"ВЫХ "+fmtNum(t.exit_price)+(t.result_r!=null?" ("+(t.result_r>0?"+":"")+t.result_r+"R)":""),
+     showarrow:false,font:{size:10,color:c2},bgcolor:"#fff",bordercolor:c2,borderwidth:1,borderpad:2});
+   }}
+ });
  return out;}
 
 function attachCross(cid,vid,hid,pid,tid,getLabels){
@@ -1377,6 +1442,7 @@ async function loadChart(){
   const data=await rc.json();let dl=[];if(rd.ok)dl=await rd.json();
   if(!Array.isArray(data)||!data.length){T("info","Нет данных");return;}
   chartData=data;chartLabels=data.map(c=>fmtTs(c.time,curTf));
+  chartEma=emaJS(data.map(c=>c.close),20);
   const dm={};dl.forEach(d=>dm[d.time]=d.delta);
   chartDelta=data.map(c=>dm[c.time]!==undefined?dm[c.time]:null);
   let keep=visRange("chart");
@@ -1385,13 +1451,7 @@ async function loadChart(){
   const yr=yRanges(chartData,chartDelta,rg[0],rg[1]),tk=buildTicks(chartData,curTf,rg[0],rg[1],plotW("chart"));
   const dec=baseDecor(chartData,chartLabels,chartDelta,curSymbol+" ("+TFN[curTf]+"), "+chartLabels[0]+" - "+chartLabels[chartLabels.length-1]);
   const traces=baseTraces(chartData,chartLabels,chartDelta,curType,curSymbol);
-  if(agentMarks.length)marksTraces(agentMarks,chartLabels,chartData,curTf,"Тест1").forEach(t=>traces.push(t));
-  if(agentPos){
-   dec.shapes.push({type:"line",xref:"paper",x0:0,x1:1,yref:"y",y0:agentPos.stop,y1:agentPos.stop,line:{color:WARN,width:1.5,dash:"dash"}});
-   dec.shapes.push({type:"line",xref:"paper",x0:0,x1:1,yref:"y",y0:agentPos.t2,y1:agentPos.t2,line:{color:UP,width:1.5,dash:"dash"}});
-   if(!agentPos.t1hit)dec.shapes.push({type:"line",xref:"paper",x0:0,x1:1,yref:"y",y0:agentPos.t1,y1:agentPos.t1,line:{color:ACCENT,width:1.2,dash:"dot"}});
-   dec.annotations.push({xref:"paper",x:0.004,yref:"y",y:agentPos.stop,xanchor:"left",text:"STOP "+fmtNum(agentPos.stop),showarrow:false,font:{size:10,color:WARN},bgcolor:"#fff",borderpad:2});
-   dec.annotations.push({xref:"paper",x:0.004,yref:"y",y:agentPos.t2,xanchor:"left",text:"T2 "+fmtNum(agentPos.t2),showarrow:false,font:{size:10,color:UP},bgcolor:"#fff",borderpad:2});}
+  traces.push(emaTrace(chartLabels,chartEma));
   const gd=$("chart");
   await Plotly.react(gd,traces,baseLayout(yr,tk,dec.shapes,dec.annotations,keep),CFG);
   if(!mainAttached){gd.on("plotly_relayout",onMainRelayout);mainAttached=true;}
@@ -1399,13 +1459,16 @@ async function loadChart(){
   T("info",curSymbol+": "+fmtNum(last.close)+" ("+((last.close-prev.close)/prev.close*100).toFixed(2)+"%) | "+(ld==null?"Δ: —":"Δ: "+(ld>=0?"+":"")+fmtNum(ld)));
  }catch(e){T("info","Ошибка: "+e);}}
 
-function agentParams(){return{bar_mult:+$("a_bar").value,close_pct:+$("a_close").value,eng_vol:+$("a_eng").value,
- retest:+$("a_retest").value,r1:+$("a_r1").value,r2:+$("a_r2").value,sess_from:$("a_from").value,
- sess_to:$("a_to").value,reverse:$("a_rev").checked};}
+function filtersParams(){return{ex_days:$("f_days").value,ex_hours:$("f_hours").value,
+ max_stop:+$("f_maxstop").value,adapt_stop:+$("f_adapt").value};}
+function moneyParams(){return{capital:+$("m_cap").value,risk_pct:+$("m_risk").value,
+ point_value:+$("m_pv").value,tick:+$("m_tick").value,margin:+$("m_go").value,
+ broker_fee:+$("m_brk").value,exchange_fee:+$("m_exch").value,slip:+$("m_slip").value,
+ maker_entry:$("m_mkin").checked,maker_targets:$("m_mktg").checked,compound:$("m_comp").checked};}
 $("agStart").onclick=async()=>{
  beep("open");
  await fetch("/api/agent/start",{method:"POST",headers:{"Content-Type":"application/json"},
-  body:JSON.stringify({symbol:curSymbol,params:agentParams(),money:moneyParams()})});
+  body:JSON.stringify({symbol:curSymbol,money:moneyParams(),filters:filtersParams()})});
  pollStatus();};
 $("agStop").onclick=async()=>{await fetch("/api/agent/stop",{method:"POST"});pollStatus();};
 
@@ -1419,13 +1482,12 @@ async function pollStatus(){
   $("agPill").className="pill "+(a.running?"on":"off");
   $("agPill").textContent=a.running?"работает":"остановлена";
   T("agSym",a.symbol+" · 5м · открыто "+a.opened+" / закрыто "+a.closed);
-  agentPos=a.pos;
   const pc=$("agPos");
   if(a.pos){
    pc.innerHTML="<div>Направление<b class='"+(a.pos.dir==="long"?"win":"loss")+"'>"+(a.pos.dir==="long"?"Long":"Short")+"</b></div>"+
     "<div>Контрактов<b>"+a.pos.qty+"</b></div><div>Вход<b>"+fmtNum(a.pos.entry)+"</b></div>"+
     "<div>Стоп<b>"+fmtNum(a.pos.stop)+(a.pos.be?" (б/у)":"")+"</b></div>"+
-    "<div>T1 2R<b>"+fmtNum(a.pos.t1)+(a.pos.t1hit?" ✓":"")+"</b></div><div>T2 4R<b>"+fmtNum(a.pos.t2)+"</b></div>"+
+    "<div>T1 EMA20<b>"+(a.pos.t1hit?"взят":"ждём касания")+"</b></div>"+
     "<div>Текущий результат<b class='"+(a.pos.pnl>=0?"win":"loss")+"'>"+(a.pos.pnl>=0?"+":"")+money(a.pos.pnl)+" ₽</b></div>";
   }else if(a.pending){
    pc.innerHTML="<div>Заявка<b class='"+(a.pending.dir==="long"?"win":"loss")+"'>"+(a.pending.dir==="long"?"Long":"Short")+"</b></div>"+
@@ -1455,6 +1517,7 @@ function hBuildWindow(force){
  H.sd=H.data.slice(lo,hi+1);
  H.sl=H.sd.map(c=>fmtTs(c.time,H.tf));
  H.sdelta=H.sd.map(c=>{const v=H.deltaAgg[c.time];return v===undefined?null:v;});
+ H.sema=H.ema.slice(lo,hi+1);
  H.sidx={};H.sd.forEach((c,i)=>{H.sidx[c.time]=i;});
  return true;}
 function hLocalView(){return[Math.max(0,H.view.lo-H.win.lo),Math.max(0,H.view.hi-H.win.lo)];}
@@ -1484,14 +1547,12 @@ function historyDecor(){
   const t=H.trades[H.selected],ei=idx[bucket(t.entry_time,H.tf)],xi=idx[bucket(t.exit_time,H.tf)];
   if(ei!==undefined){
    const x0=H.sl[ei],x1=(xi!==undefined?H.sl[xi]:H.sl[Math.min(H.sd.length-1,ei+1)]);
-   dec.shapes.push({type:"rect",xref:"x",x0,x1,yref:"y",y0:Math.min(t.stop,t.target),y1:Math.max(t.stop,t.target),fillcolor:"rgba(31,119,180,0.07)",line:{width:0},layer:"below"});
    dec.shapes.push({type:"line",xref:"x",x0,x1,yref:"y",y0:t.stop,y1:t.stop,line:{color:WARN,width:1.6,dash:"dash"}});
-   dec.shapes.push({type:"line",xref:"x",x0,x1,yref:"y",y0:t.target,y1:t.target,line:{color:UP,width:1.6,dash:"dash"}});
-   dec.shapes.push({type:"line",xref:"x",x0,x1,yref:"y",y0:t.target1,y1:t.target1,line:{color:ACCENT,width:1.2,dash:"dot"}});
    dec.annotations.push({xref:"x",x:x0,yref:"y",y:t.stop,xanchor:"left",text:"STOP "+fmtNum(t.stop),showarrow:false,font:{size:10,color:WARN},bgcolor:"#fff",borderpad:2});
-   dec.annotations.push({xref:"x",x:x0,yref:"y",y:t.target1,xanchor:"left",text:"T1 50% "+fmtNum(t.target1),showarrow:false,font:{size:10,color:ACCENT},bgcolor:"#fff",borderpad:2});
-   dec.annotations.push({xref:"x",x:x0,yref:"y",y:t.target,xanchor:"left",text:"T2 "+fmtNum(t.target),showarrow:false,font:{size:10,color:UP},bgcolor:"#fff",borderpad:2});
   }}
+ if($("h_labels").checked){
+  const lv=hLocalView();
+  tradeLabels(H.trades,H.sl,H.sd,H.tf,H.selected,14,lv[0],lv[1]).forEach(a=>dec.annotations.push(a));}
  return dec;}
 function overlayTraces(){
  const list=($("h_showAll").checked&&H.trades.length)?H.trades:[];
@@ -1519,6 +1580,7 @@ function renderHistory(reset){
  const yr=yRanges(H.sd,H.sdelta,a,b),tk=buildTicks(H.sd,H.tf,a,b,plotW("hchart"));
  const dec=historyDecor();
  const traces=baseTraces(H.sd,H.sl,H.sdelta,curType,"RTS");
+ if($("h_showEma").checked)traces.push(emaTrace(H.sl,H.sema));
  H.baseCount=traces.length;
  const ov=overlayTraces();ov.forEach(t=>traces.push(t));
  H.overlayIdx=ov.map((_,i)=>H.baseCount+i);
@@ -1563,6 +1625,7 @@ function applyTf(keepView){
  if(keepView&&H.view&&H.data.length){t0=H.data[H.view.lo].time;t1=H.data[H.view.hi].time;}
  H.data=aggregate(H.base,H.tf);
  H.labels=H.data.map(c=>fmtTs(c.time,H.tf));
+ H.ema=emaJS(H.data.map(c=>c.close),20);
  H.deltaAgg={};
  Object.keys(H.deltaBase).forEach(k=>{const b=bucket(+k,H.tf);H.deltaAgg[b]=(H.deltaAgg[b]||0)+H.deltaBase[k];});
  H.win=null;H.view=null;
@@ -1594,7 +1657,7 @@ async function startHistory(force){
     T("h_rolls","склеек: "+H.rolls.length);
     $("h_empty").style.display="none";
     $("h_prog").style.width="100%";
-    setBox("h_status","✅ История загружена: "+H.base.length.toLocaleString("ru-RU")+" пятиминутных баров, контракты "+H.contracts.join(" → ")+". Данные сохранены локально — следующий раз откроется мгновенно.","ok");
+    setBox("h_status","✅ История загружена: "+H.base.length.toLocaleString("ru-RU")+" пятиминутных баров, контракты "+H.contracts.join(" → ")+". Данные сохранены локально.","ok");
     applyTf(true);
     runHistory();
    }else{
@@ -1614,6 +1677,8 @@ $("h_reload").onclick=()=>{
  startHistory(true);};
 $("h_showRolls").onchange=()=>updateOverlays();
 $("h_showAll").onchange=()=>updateOverlays();
+$("h_showEma").onchange=()=>renderHistory(false);
+$("h_labels").onchange=()=>updateOverlays();
 document.querySelectorAll("[data-zoom]").forEach(b=>b.onclick=()=>{
  if(!H.ready||!H.data.length)return;
  const v=b.dataset.zoom;
@@ -1630,16 +1695,6 @@ document.querySelectorAll("[data-zoom]").forEach(b=>b.onclick=()=>{
  for(let i=0;i<H.data.length;i++){if(H.data[i].time>=cut){lo=i;break;}}
  zoomAbs(lo,H.data.length-1);});
 
-function histParams(){return{sess_from:$("p_from").value,sess_to:$("p_to").value,sess_mult:+$("p_sess").value,
- bar_mult:+$("p_bar").value,range_mult:+$("p_range").value,close_pct:+$("p_close").value,
- eng_min:+$("p_emin").value,eng_max:+$("p_emax").value,eng_vol:+$("p_evol").value,
- narrow_r:+$("p_nr").value,narrow_m:+$("p_nm").value,retest:+$("p_retest").value,buf:+$("p_buf").value,
- r1:+$("p_r1").value,r2:+$("p_r2").value,hold:+$("p_hold").value,reverse:$("p_rev").checked};}
-function moneyParams(){return{capital:+$("m_cap").value,risk_pct:+$("m_risk").value,
- point_value:+$("m_pv").value,tick:+$("m_tick").value,margin:+$("m_go").value,
- broker_fee:+$("m_brk").value,exchange_fee:+$("m_exch").value,slip:+$("m_slip").value,
- maker_entry:$("m_mkin").checked,maker_targets:$("m_mktg").checked,compound:$("m_comp").checked};}
-
 async function runHistory(){
  if(!H.ready){setBox("h_runStatus","История ещё загружается.","warn");return;}
  if(H_RUN)return;
@@ -1648,7 +1703,7 @@ async function runHistory(){
  setBox("h_runStatus","⏳ Тест1 считает по "+H.base.length.toLocaleString("ru-RU")+" барам…");
  try{
   const r=await fetch("/api/history/run",{method:"POST",headers:{"Content-Type":"application/json"},
-   body:JSON.stringify({params:histParams(),money:moneyParams()})});
+   body:JSON.stringify({money:moneyParams(),filters:filtersParams()})});
   const j=await r.json();
   if(!r.ok){setBox("h_runStatus","❌ "+(j.error||r.status),"err");return;}
   H.trades=j.trades;H.stats=j.stats;H.money=j.money;
@@ -1656,7 +1711,7 @@ async function runHistory(){
   T("h_runTag","Тест1 · "+j.stats.total+" сделок");
   T("h_resTag",j.stats.total+" сделок · "+money(j.money.final)+" ₽");
   renderHistStats(j);updateOverlays();renderEquity();renderEquityRub();
-  setBox("h_runStatus","✅ "+j.stats.total+" сделок · прибыль "+(j.money.profit>=0?"+":"")+money(j.money.profit)+" ₽ ("+(j.money.return_pct>=0?"+":"")+j.money.return_pct+"%) · пропущено по капиталу: "+j.money.skipped+". График не перезагружается.","ok");
+  setBox("h_runStatus","✅ "+j.stats.total+" сделок · прибыль "+(j.money.profit>=0?"+":"")+money(j.money.profit)+" ₽ ("+(j.money.return_pct>=0?"+":"")+j.money.return_pct+"%) · пропущено фильтрами/капиталом: "+j.money.skipped+".","ok");
  }catch(e){setBox("h_runStatus","❌ "+e,"err");}
  finally{H_RUN=false;btn.disabled=false;}}
 $("h_run").onclick=runHistory;
@@ -1692,7 +1747,7 @@ function renderHistStats(j){
   "<span>Ожидание: <b class='"+(exp>=0?"win":"loss")+"'>"+(exp>=0?"+":"")+exp.toFixed(2)+"R</b></span>"+
   "<span>Серия убытков: <b>"+mx+"</b></span><span>Удержание: <b>"+held+" бар.</b></span>";
  const tb=document.querySelector("#h_trades tbody");tb.innerHTML="";
- if(!j.trades.length){tb.innerHTML='<tr><td colspan="12" style="text-align:center;color:var(--muted)">Сделок нет — ослабь параметры или увеличь капитал.</td></tr>';return;}
+ if(!j.trades.length){tb.innerHTML='<tr><td colspan="12" style="text-align:center;color:var(--muted)">Сделок нет — ослабь фильтры или увеличь капитал.</td></tr>';return;}
  j.trades.forEach((t,i)=>{const tr=document.createElement("tr");
   const dir=t.direction==="long"?"<span class='win'>Long</span>":"<span class='loss'>Short</span>";
   tr.innerHTML="<td>"+(i+1)+"</td><td>"+fmtTs(t.entry_time,300)+"</td><td style='text-align:left'>"+dir+"</td>"+
@@ -1742,9 +1797,9 @@ function renderEquityRub(){
 
 $("h_csv").onclick=()=>{
  if(!H.trades.length){setBox("h_runStatus","Нет сделок для экспорта.","warn");return;}
- const head="n,direction,entry_time,entry,stop,target1,target2,exit_time,exit_price,result_r,bars_held,qty,pnl_rub,equity,note";
+ const head="n,direction,entry_time,entry,stop,t1_ema,t2_ema,exit_time,exit_price,result_r,bars_held,qty,pnl_rub,equity,note";
  const rows=H.trades.map((t,i)=>[i+1,t.direction,new Date(t.entry_time*1000).toISOString(),t.entry,t.stop,
-  t.target1,t.target,new Date(t.exit_time*1000).toISOString(),t.exit_price,t.result_r,t.bars_held||"",
+  t.target1||"",t.target||"",new Date(t.exit_time*1000).toISOString(),t.exit_price,t.result_r,t.bars_held||"",
   t.qty,t.pnl_rub,t.equity,'"'+String(t.note||"").replace(/"/g,"'")+'"'].join(","));
  const blob=new Blob(["\ufeff"+head+"\n"+rows.join("\n")],{type:"text/csv;charset=utf-8"});
  const a=document.createElement("a");a.href=URL.createObjectURL(blob);a.download="test1_rts_2026.csv";
@@ -1764,13 +1819,13 @@ function renderJournal(){
  if(s==="old")rows=rows.slice().reverse();
  if(s==="r")rows=rows.slice().sort((a,b)=>(b.result_r||-99)-(a.result_r||-99));
  const tb=document.querySelector("#j_table tbody");tb.innerHTML="";
- if(!rows.length)tb.innerHTML='<tr><td colspan="13" style="text-align:center;color:var(--muted)">Сделок нет. Запусти стратегию Тест1 на вкладке «График».</td></tr>';
+ if(!rows.length)tb.innerHTML='<tr><td colspan="12" style="text-align:center;color:var(--muted)">Сделок нет. Запусти стратегию Тест1 на вкладке «График».</td></tr>';
  rows.forEach(t=>{
   const tr=document.createElement("tr");
   const dir=t.direction==="long"?"<span class='win'>Long</span>":"<span class='loss'>Short</span>";
   const r=t.result_r;
   tr.innerHTML="<td>"+t.ts+"</td><td>"+t.symbol+"</td><td style='text-align:left'>"+dir+"</td>"+
-   "<td>"+fmtNum(t.entry)+"</td><td>"+fmtNum(t.stop)+"</td><td>"+fmtNum(t.target)+"</td>"+
+   "<td>"+fmtNum(t.entry)+"</td><td>"+fmtNum(t.stop)+"</td>"+
    "<td>"+(t.exit_price!=null?fmtNum(t.exit_price):"—")+"</td><td>"+(t.qty||t.lots||1)+"</td>"+
    "<td class='"+(t.pnl_rub>0?"win":t.pnl_rub<0?"loss":"")+"'>"+(t.pnl_rub!=null?((t.pnl_rub>=0?"+":"")+money(t.pnl_rub)):"—")+"</td>"+
    "<td class='"+(r>0?"win":r<0?"loss":"")+"'>"+(r!=null?((r>0?"+":"")+r+"R"):"—")+"</td>"+
@@ -1800,6 +1855,100 @@ $("j_clear").onclick=async()=>{
  if(!confirm("Удалить все сделки из журнала?"))return;
  await fetch("/api/trades/clear",{method:"POST"});loadJournal();};
 
+function zoomX(cid,factor,frac,isHist){
+ const gd=$(cid),fl=gd._fullLayout;if(!fl||!fl.xaxis)return;
+ const r=Array.isArray(fl.xaxis.range)?fl.xaxis.range:null;if(!r)return;
+ const off=isHist?(H.win?H.win.lo:0):0,n=isHist?H.data.length:chartData.length;
+ if(!n)return;
+ const A=r[0]+off,B=r[1]+off,anchor=A+(B-A)*frac;
+ let na=anchor-(anchor-A)*factor,nb=anchor+(B-anchor)*factor;
+ if(nb-na<10){const c=(na+nb)/2;na=c-5;nb=c+5;}
+ na=Math.max(-0.5,na);nb=Math.min(n-0.5,nb);
+ if(nb-na<10)return;
+ if(isHist)zoomAbs(Math.round(na),Math.round(nb));
+ else Plotly.relayout(gd,{"xaxis.range":[na,nb]});}
+function zoomY(cid,factor,py){
+ const gd=$(cid),fl=gd._fullLayout;if(!fl)return;
+ const T=fl.margin.t,ph=fl.height-T-fl.margin.b;if(ph<=0)return;
+ const frac=1-(py-T)/ph;
+ let key="yaxis";if(frac<0.42&&frac>=0.24)key="yaxis2";else if(frac<0.24)key="yaxis3";
+ const ax=fl[key];if(!ax||!Array.isArray(ax.range))return;
+ const lo=ax.range[0],hi=ax.range[1],v=ax.p2c(py-T);
+ let nlo=v-(v-lo)*factor,nhi=v+(hi-v)*factor;
+ if(key==="yaxis2")nlo=Math.max(0,nlo);
+ if(!(nhi>nlo))return;
+ rangeLock=true;
+ Plotly.relayout(gd,{[key+".range"]:[nlo,nhi]});
+ setTimeout(()=>{rangeLock=false;},70);}
+function attachAxis(cid,xid,yid,isHist){
+ const xs=$(xid),ys=$(yid),gd=$(cid);
+ if(!xs||!ys||!gd)return;
+ const fracX=cx=>{const fl=gd._fullLayout;if(!fl)return .5;
+  const r=gd.getBoundingClientRect(),L=fl.margin.l,W=fl.width,R=fl.margin.r;
+  return Math.min(1,Math.max(0,(cx-r.left-L)/Math.max(1,W-L-R)));};
+ let raf=0,acc=0,frac=.5,last=0,mode=null;
+ const flush=()=>{raf=0;if(!mode)return;const d=acc;acc=0;
+  if(mode==="x")zoomX(cid,Math.exp(-d/220),frac,isHist);
+  else zoomY(cid,Math.exp(d/220),last-gd.getBoundingClientRect().top);};
+ const move=e=>{
+  if(mode==="x"){acc+=e.clientX-last;last=e.clientX;}
+  else{acc+=e.clientY-last;last=e.clientY;}
+  if(!raf)raf=requestAnimationFrame(flush);};
+ const up=()=>{mode=null;document.removeEventListener("mousemove",move);
+  document.removeEventListener("mouseup",up);document.body.style.cursor="";};
+ const down=(e,m)=>{e.preventDefault();mode=m;last=(m==="x")?e.clientX:e.clientY;
+  if(m==="x")frac=fracX(e.clientX);
+  acc=0;document.body.style.cursor=(m==="x")?"ew-resize":"ns-resize";
+  document.addEventListener("mousemove",move);document.addEventListener("mouseup",up);};
+ xs.addEventListener("mousedown",e=>down(e,"x"));
+ ys.addEventListener("mousedown",e=>down(e,"y"));
+ xs.addEventListener("wheel",e=>{e.preventDefault();
+  zoomX(cid,Math.exp(e.deltaY/600),fracX(e.clientX),isHist);},{passive:false});
+ ys.addEventListener("wheel",e=>{e.preventDefault();
+  zoomY(cid,Math.exp(e.deltaY/600),e.clientY-gd.getBoundingClientRect().top);},{passive:false});
+ xs.addEventListener("dblclick",()=>{
+  if(isHist){if(!H.ready)return;H.view=hClampView(0,H.data.length-1);hBuildWindow(true);renderHistory(false);}
+  else{rangeLock=true;Plotly.relayout(gd,{"xaxis.autorange":true});
+   setTimeout(()=>{rangeLock=false;onMainRelayout();},80);}});
+ ys.addEventListener("dblclick",e=>{
+  const fl=gd._fullLayout;if(!fl)return;
+  const py=e.clientY-gd.getBoundingClientRect().top;
+  const T=fl.margin.t,ph=fl.height-T-fl.margin.b,frac=1-(py-T)/ph;
+  let key="yaxis";if(frac<0.42&&frac>=0.24)key="yaxis2";else if(frac<0.24)key="yaxis3";
+  rangeLock=true;Plotly.relayout(gd,{[key+".autorange"]:true});
+  setTimeout(()=>{rangeLock=false;},80);});}
+
+let FS_EL=null;
+function fsPaint(){
+ const nat=document.fullscreenElement||document.webkitFullscreenElement||null;
+ const cur=nat||FS_EL;
+ [["chartWrap","fsChart"],["hBox","fsHist"]].forEach(p=>{
+  const el=$(p[0]),btn=$(p[1]);if(!el||!btn)return;
+  const on=(cur===el);
+  btn.textContent=on?"✕":"⛶";
+  btn.title=on?"Выйти из полного экрана (Esc)":"Во весь экран";});}
+function fsResize(){
+ setTimeout(()=>{
+  if(chartData.length){Plotly.Plots.resize("chart");onMainRelayout();}
+  if(H.ready&&H.data.length){Plotly.Plots.resize("hchart");hRelayoutView();}
+ },140);}
+function fsToggle(id){
+ const el=$(id);if(!el)return;
+ const nat=document.fullscreenElement||document.webkitFullscreenElement;
+ if(nat){const ex=document.exitFullscreen||document.webkitExitFullscreen;if(ex)ex.call(document);return;}
+ if(FS_EL===el){el.classList.remove("maximized");document.body.classList.remove("noscroll");
+  FS_EL=null;fsPaint();fsResize();return;}
+ const fb=()=>{el.classList.add("maximized");document.body.classList.add("noscroll");
+  FS_EL=el;fsPaint();fsResize();};
+ const req=el.requestFullscreen||el.webkitRequestFullscreen;
+ if(req){try{const p=req.call(el);if(p&&p.catch)p.catch(fb);}catch(e){fb();}}
+ else fb();}
+document.addEventListener("fullscreenchange",()=>{fsPaint();fsResize();});
+document.addEventListener("webkitfullscreenchange",()=>{fsPaint();fsResize();});
+document.addEventListener("keydown",e=>{
+ if(e.key==="Escape"&&FS_EL){FS_EL.classList.remove("maximized");
+  document.body.classList.remove("noscroll");FS_EL=null;fsPaint();fsResize();}});
+
 window.addEventListener("resize",()=>{
  if(curTab==="chart"&&chartData.length)Plotly.Plots.resize("chart");
  if(curTab==="history"&&H.ready){Plotly.Plots.resize("hchart");
@@ -1813,10 +1962,15 @@ async function init(){
  curSymbol=SYMBOLS[0];$("symbol").value=curSymbol;
  $("symbol").onchange=()=>{curSymbol=$("symbol").value;loadChart();};
  buildTfBar();
- document.querySelectorAll("#historyWrap .grid-params input,#historyWrap .row input").forEach(el=>{
+ document.querySelectorAll("#historyWrap .grid-params input").forEach(el=>{
   el.addEventListener("input",scheduleRun);el.addEventListener("change",scheduleRun);});
  const hb=$("h_auto");
  if(hb)hb.addEventListener("change",()=>{if(hb.checked)scheduleRun();});
+ attachAxis("chart","axX","axY",false);
+ attachAxis("hchart","haxX","haxY",true);
+ $("fsChart").onclick=()=>fsToggle("chartWrap");
+ $("fsHist").onclick=()=>fsToggle("hBox");
+ fsPaint();
  loadChart();pollStatus();
  setInterval(pollStatus,15000);
  setInterval(()=>{if(curTab==="chart"&&$("auto").checked)loadChart();},30000);}
