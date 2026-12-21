@@ -11,7 +11,7 @@ from datetime import datetime, timezone, timedelta
 from flask import Flask, request, jsonify
 
 app = Flask(__name__)
-VERSION = "test1-v17"
+VERSION = "test1-v20"
 
 def _load_token():
     t = os.getenv("TOKEN_ALOR", "").strip()
@@ -304,31 +304,6 @@ def ws_run():
             WSOK["errors"] = (WSOK["errors"] + [str(e)[:80]])[-5:]
         time.sleep(5)
 
-def candle_ping():
-    tok = WSOK.get("jwt") or jwt()
-    if not tok: return
-    s = FOCUS["symbol"]; tf = FOCUS["tf"]; g = str(uuid.uuid4())
-    def op(w):
-        w.send(json.dumps({"opcode": "CandlesGetAndSubscribe", "guid": g, "token": tok, "code": s,
-                           "exchange": "MOEX", "instrumentGroup": "RFUD", "tf": tf, "format": "Simple"}))
-    def ms(w, m):
-        try: msg = json.loads(m)
-        except Exception: return
-        if msg.get("guid") != g: return
-        d = msg.get("data")
-        if d is None: return
-        for it in (d if isinstance(d, list) else [d]):
-            if isinstance(it, dict) and "open" in it: ingest_candle(s, tf, it)
-    w = websocket.WebSocketApp(WS_URL, on_open=op, on_message=ms)
-    t = threading.Timer(4.0, lambda: w.close()); t.daemon = True; t.start()
-    try: w.run_forever()
-    except Exception: pass
-    t.cancel()
-
-def candle_loop():
-    while True:
-        candle_ping(); time.sleep(5)
-
 def flush_loop():
     while True:
         time.sleep(60)
@@ -343,24 +318,99 @@ def flush_loop():
         except Exception as e:
             print("flush:", e, flush=True)
 
+# ===== постоянное соединение свечей (реальное время) =====
+BARS = {"app": None, "guid": None, "sym": None, "tf": None, "ok": False, "n": 0, "err": None}
+HISTC = {}
+
+def _tok():
+    return WSOK.get("jwt") or jwt()
+
+def bars_sub(ws, sym, tf):
+    old = BARS.get("guid")
+    if old:
+        try: ws.send(json.dumps({"opcode": "unsubscribe", "guid": old, "token": _tok()}))
+        except Exception: pass
+    g = str(uuid.uuid4())
+    BARS.update(guid=g, sym=sym, tf=tf, ok=False)
+    frm = int(time.time()) - min(2 * 86400, 600 * tf)
+    ws.send(json.dumps({"opcode": "BarsGetAndSubscribe", "guid": g, "token": _tok(),
+                        "code": sym, "exchange": "MOEX", "instrumentGroup": "RFUD",
+                        "tf": str(tf), "from": frm, "skipHistory": False,
+                        "splitAdjust": False, "format": "Simple", "frequency": 250}))
+
+def bars_on_open(ws):
+    BARS["app"] = ws; BARS["err"] = None
+    bars_sub(ws, FOCUS["symbol"], FOCUS["tf"])
+
+def bars_on_message(ws, m):
+    try: msg = json.loads(m)
+    except Exception: return
+    code = msg.get("httpCode")
+    if code == 200:
+        BARS["ok"] = True; return
+    if code not in (None, 100):
+        BARS["ok"] = False; BARS["err"] = str(msg.get("message"))[:120]; return
+    if msg.get("guid") != BARS.get("guid"): return
+    d = msg.get("data")
+    if not d: return
+    for it in (d if isinstance(d, list) else [d]):
+        if isinstance(it, dict) and "close" in it:
+            ingest_candle(BARS["sym"], BARS["tf"], it); BARS["n"] += 1
+
+def bars_on_error(ws, e):
+    BARS["ok"] = False; BARS["err"] = str(e)[:120]
+
+def bars_on_close(ws, a, b):
+    BARS["ok"] = False; BARS["app"] = None
+
+def bars_resub():
+    ws = BARS.get("app")
+    if ws:
+        try: bars_sub(ws, FOCUS["symbol"], FOCUS["tf"])
+        except Exception as e: BARS["err"] = str(e)[:120]
+
+def bars_run():
+    back = 2
+    while True:
+        try:
+            w = websocket.WebSocketApp(WS_URL, on_open=bars_on_open, on_message=bars_on_message,
+                                       on_error=bars_on_error, on_close=bars_on_close)
+            w.run_forever(ping_interval=30, ping_timeout=15)
+        except Exception as e:
+            BARS["err"] = str(e)[:120]
+        time.sleep(back)
+        back = 2 if BARS.get("ok") else min(30, back * 2)
+
+def http_bars(sym, tf):
+    key = (sym, tf); now = int(time.time())
+    with LOCK:
+        c = HISTC.get(key)
+        if c and now - c["ts"] < 300:
+            return c["bars"]
+    bars = fetch_range(sym, tf, now - CHART_DAYS.get(tf, 12) * 86400, now)
+    with LOCK:
+        HISTC[key] = {"ts": now, "bars": bars}
+    return bars
+
+def live_candles(sym, tf):
+    base = http_bars(sym, tf)
+    with LOCK:
+        m = LIVE.get(sym, {}).get(tf, {})
+        tail = sorted(m.values(), key=lambda c: c["time"]) if m else []
+    if not tail:
+        return base
+    cut = tail[0]["time"]
+    return dedupe_sort([c for c in base if c["time"] < cut] + tail)
+
 with LOCK:
     for s in ACTIVE: DELTA.setdefault(s, new_state())
 threading.Thread(target=ws_run, daemon=True).start()
-threading.Thread(target=candle_loop, daemon=True).start()
+threading.Thread(target=bars_run, daemon=True).start()
 threading.Thread(target=flush_loop, daemon=True).start()
-
-def live_candles(sym, tf):
-    now = int(time.time())
-    with LOCK:
-        m = LIVE.get(sym, {}).get(tf, {})
-        if m and now - max(m) < 1800:
-            return sorted(m.values(), key=lambda c: c["time"])
-    return fetch_range(sym, tf, now - CHART_DAYS.get(tf, 12) * 86400, now)
 
 P0 = {"sess_from": "07:20", "sess_to": "22:00", "sess_mult": 1.0, "bar_mult": 2.0, "range_mult": 1.0,
       "close_pct": 15.0, "eng_min": 1, "eng_max": 4, "eng_vol": 0.30, "narrow_r": 0.5, "narrow_m": 3.0,
       "retest": 12, "buf": 0.0}
-# ==== НАСТРОЙКИ В КОДЕ (на сайте не редактируются) ====
 DEF_FILT = {"ex_days": [5, 6], "ex_hours": [13, 14, 15], "max_stop": 110, "adapt_stop": 0.0}
 DEF_MONEY = {"capital": 300000, "risk_pct": 2.0, "point_value": 1.45, "tick": 10, "margin": 15000,
              "broker_fee": 0.1, "exchange_fee": 2.0, "slip": 0,
@@ -776,6 +826,25 @@ threading.Thread(target=ag_loop, daemon=True).start()
 def api_version():
     return jsonify({"version": VERSION, "active": ACTIVE, "strategy": STRATEGY})
 
+@app.route("/api/lag")
+def api_lag():
+    now = int(time.time())
+    out = {"local_time": now,
+           "bars_ws": {"ok": BARS["ok"], "sym": BARS["sym"], "tf": BARS["tf"],
+                       "msgs": BARS["n"], "err": BARS["err"]}}
+    with LOCK:
+        m = LIVE.get(FOCUS["symbol"], {}).get(FOCUS["tf"], {})
+        out["ws_last"] = max(m) if m else None
+        out["ws_age_sec"] = (now - max(m)) if m else None
+    try:
+        cs = live_candles(FOCUS["symbol"], FOCUS["tf"])
+        out["chart_bars"] = len(cs)
+        out["chart_last"] = cs[-1]["time"] if cs else None
+        out["chart_age_sec"] = (now - cs[-1]["time"]) if cs else None
+    except Exception as e:
+        out["err"] = str(e)[:120]
+    return jsonify(out)
+
 @app.route("/api/meta")
 def meta():
     return jsonify({"symbols": ACTIVE, "tf_names": TF_NAMES, "agg_tfs": AGG_TFS, "agg_names": AGG_NAMES,
@@ -790,6 +859,7 @@ def focus():
         tf = int(d.get("tf"))
         if tf in TFS: FOCUS["tf"] = tf
     except (TypeError, ValueError): pass
+    bars_resub()
     return jsonify({"ok": True})
 
 @app.route("/api/candles")
@@ -821,6 +891,7 @@ def status():
                "pnl": round(q["pnl"] - q["fees"], 0),
                "real": round((q["pnl"] - q["fees"]) / q["risk_rub"], 2) if q["risk_rub"] else 0}
     return jsonify({"ws": WSOK["connected"], "trades": n, "saved": WSOK["saved"],
+                    "bars": {"ok": BARS["ok"], "n": BARS["n"], "err": BARS["err"]},
                     "agent": {"running": AG["running"], "symbol": AG["symbol"], "tf": AG["tf"],
                               "opened": AG["opened"], "closed": AG["closed"], "log": AG["log"][-12:],
                               "pending": AG["pending"], "error": AG["error"], "pos": pos}})
@@ -859,6 +930,10 @@ def history_run():
     p = dict(P0)
     M = dict(DEF_MONEY); M.update(d.get("money", {}))
     F = dict(DEF_FILT)
+    fr = d.get("filters", {})
+    F.update({k: v for k, v in fr.items() if k in ("max_stop", "adapt_stop")})
+    F["ex_days"] = parse_int_list(fr.get("ex_days", F["ex_days"]), DEF_FILT["ex_days"])
+    F["ex_hours"] = parse_int_list(fr.get("ex_hours", F["ex_hours"]), DEF_FILT["ex_hours"])
     setting("money", json.dumps(M)); setting("filters", json.dumps(F))
     res = backtest(HIST["data"]["candles"], p, M, F)
     return jsonify({"trades": res["trades"], "stats": stats_of(res["trades"]),
@@ -869,6 +944,10 @@ def agent_start():
     d = request.get_json(force=True)
     M = dict(DEF_MONEY); M.update(d.get("money", {}))
     F = dict(DEF_FILT)
+    fr = d.get("filters", {})
+    F.update({k: v for k, v in fr.items() if k in ("max_stop", "adapt_stop")})
+    F["ex_days"] = parse_int_list(fr.get("ex_days", F["ex_days"]), DEF_FILT["ex_days"])
+    F["ex_hours"] = parse_int_list(fr.get("ex_hours", F["ex_hours"]), DEF_FILT["ex_hours"])
     setting("money", json.dumps(M)); setting("filters", json.dumps(F))
     sym = d.get("symbol") if d.get("symbol") in ACTIVE else FOCUS["symbol"]
     AG.update(running=True, symbol=sym, tf=300, p=dict(P0), filt=F, cursor=0, pending=None, pos=None,
@@ -977,6 +1056,7 @@ APP_HTML = r"""<!DOCTYPE html>
   .card{background:var(--paper);border:1px solid var(--line);border-radius:7px;padding:14px;margin-bottom:14px;box-shadow:0 1px 2px rgba(0,0,0,.06)}
   .card h3{margin:0 0 10px;font-size:14px;border-left:3px solid var(--accent);padding-left:8px;display:flex;align-items:center;gap:8px;flex-wrap:wrap}
   .card h3 .tag{font-size:11px;font-weight:600;color:var(--muted);background:var(--surface);border:1px solid var(--line);border-radius:10px;padding:1px 8px}
+  .card h3 .grow{flex:1}
   .row{display:flex;flex-wrap:wrap;gap:10px;align-items:center}
   button.run{background:var(--accent);border-color:var(--accent);color:#fff;font-weight:700;padding:8px 18px;cursor:pointer}
   button.run:hover{background:var(--accent-hi)}
@@ -1033,6 +1113,38 @@ APP_HTML = r"""<!DOCTYPE html>
   .poscard b{display:block;font-size:14px}
   .empty{padding:40px 18px;text-align:center;color:var(--muted)}
   .empty b{display:block;color:var(--ink);font-size:15px;margin-bottom:6px}
+  .insp-ctrl{display:flex;flex-wrap:wrap;gap:14px;align-items:flex-start;padding:10px 12px;margin-bottom:12px;background:linear-gradient(135deg,#f7f9fc,#eef2f7);border:1px solid var(--line);border-radius:8px}
+  .insp-cg{display:flex;flex-wrap:wrap;gap:10px;align-items:center}
+  .insp-toggles{gap:8px}
+  .insp-chk{display:flex;gap:5px;align-items:center;font-size:11.5px;cursor:pointer;color:#2c3138;background:#fff;border:1px solid var(--line);border-radius:14px;padding:3px 9px;transition:border-color .15s,box-shadow .15s}
+  .insp-chk:hover{border-color:var(--info);box-shadow:0 0 0 2px rgba(31,119,180,.10)}
+  .insp-chk input{accent-color:var(--info);margin:0}
+  .insp-rng{display:flex;gap:7px;align-items:center;font-size:11.5px;color:#4a5058}
+  .insp-rng input[type=range]{width:96px;accent-color:var(--violet);background:none;border:none;padding:0}
+  .insp-rng b{min-width:30px;text-align:right;font-variant-numeric:tabular-nums;color:#1b1f24}
+  .insp-sel{display:flex;gap:6px;align-items:center;font-size:11.5px;color:#4a5058}
+  .insp-sel select{background:#fff;color:#000;border:1px solid var(--line);padding:3px 7px;font-size:11.5px}
+  .insp-acts{margin-left:auto}
+  .insp-grid{display:grid;grid-template-columns:360px 1fr;gap:16px;align-items:start}
+  .insp-ladder{width:100%;height:auto;display:block}
+  .insp-scroll{max-height:260px;overflow:auto;border:1px solid var(--line);border-radius:7px}
+  .insp-scroll::-webkit-scrollbar{width:10px;height:10px}
+  .insp-scroll::-webkit-scrollbar-track{background:#eef2f7;border-left:1px solid var(--line)}
+  .insp-scroll::-webkit-scrollbar-thumb{background:linear-gradient(180deg,var(--info),var(--violet));border:2px solid #eef2f7;border-radius:6px}
+  .insp-tbl{width:100%;border-collapse:collapse;font-size:12px;font-variant-numeric:tabular-nums}
+  .insp-tbl th{background:#f4f7fa;color:#5a6068;font-weight:600;text-align:right;padding:6px 8px;position:sticky;top:0;z-index:2}
+  .insp-tbl th:first-child,.insp-tbl td:first-child{text-align:left}
+  .insp-tbl td{padding:7px 8px;border-bottom:1px solid var(--grid);text-align:right;white-space:nowrap}
+  .insp-tbl td i{display:inline-block;width:9px;height:9px;border-radius:2px;margin-right:7px;vertical-align:middle}
+  .insp-tbl tr.insp-off td{color:#9aa1a9}
+  .insp-chips{display:flex;flex-wrap:wrap;gap:9px;margin-top:11px}
+  .insp-chips span{background:var(--surface);border:1px solid var(--line);border-radius:6px;padding:5px 9px;font-size:11px;color:#5a6068}
+  .insp-chips b{display:block;font-size:13.5px;color:#14181d;margin-top:2px}
+  .insp-empty{padding:26px 16px;text-align:center;color:var(--muted);border:1px dashed var(--line);border-radius:8px;background:var(--surface)}
+  .insp-empty b{display:block;color:var(--ink);font-size:14px;margin-bottom:6px}
+  .insp-toast{position:fixed;left:50%;bottom:26px;transform:translate(-50%,14px);z-index:400;background:linear-gradient(135deg,#101418,#1d2430);color:#eaf2ff;border:1px solid var(--info);padding:9px 16px;border-radius:9px;font-size:12.5px;opacity:0;pointer-events:none;transition:opacity .2s,transform .2s;box-shadow:0 8px 26px rgba(0,0,0,.35)}
+  .insp-toast.on{opacity:1;transform:translate(-50%,0)}
+  @media (max-width:900px){.insp-grid{grid-template-columns:1fr}.insp-acts{margin-left:0}}
   @media (max-width:760px){
     nav{flex-wrap:wrap} nav .status{width:100%;order:9}
     #chart{height:calc(100vh - 200px)}
@@ -1097,12 +1209,26 @@ APP_HTML = r"""<!DOCTYPE html>
     <div class="row">
       <button class="run" id="h_run">▶ Запуск</button>
       <button class="ghost" id="h_clear">Убрать сделки</button>
-      <label style="display:flex;gap:6px;align-items:center;font-size:12px;cursor:pointer"><input type="checkbox" id="h_auto" checked> авто-пересчёт при изменении капитала</label>
+      <label style="display:flex;gap:6px;align-items:center;font-size:12px;cursor:pointer"><input type="checkbox" id="h_auto" checked> авто-пересчёт при изменении фильтров и капитала</label>
     </div>
-    <div class="note">Сигналы стратегии зафиксированы и не редактируются: перебой объёма, поглощение 1–4 баров, вход на тесте середины, стоп за экстремум. Выход: пока цена выше EMA20 (лонг) — держим; 50% на касании EMA20 и стоп в б/у; остаток когда цена закрылась за EMA20. Выходные, 13–15 МСК и стоп больше 110 пунктов отключены в коде.</div>
-    <h3 style="margin-top:14px">Капитал</h3>
+    <h3 style="margin-top:14px">Фильтры</h3>
+    <div class="grid-params">
+      <label>Дни-исключения (0=Пн…6=Вс)<input type="text" id="f_days" value="5,6"></label>
+      <label>Часы-исключения (МСК)<input type="text" id="f_hours" value="13,14,15"></label>
+      <label>Макс. стоп, пунктов (0=выкл)<input type="number" id="f_maxstop" step="5" value="110"></label>
+      <label>Макс. стоп × медианы 240 (0=выкл)<input type="number" id="f_adapt" step="0.1" value="0"></label>
+    </div>
+    <div class="note">Сигналы стратегии зафиксированы: перебой объёма, поглощение 1–4 баров, вход на тесте середины, стоп за экстремум. Выход: пока цена выше EMA20 (лонг) — держим; 50% на касании EMA20 и стоп в б/у; остаток когда цена закрылась за EMA20.</div>
+    <h3 style="margin-top:14px">Капитал и риск <span class="tag">RTS: пункт ≈ 1,45 ₽, шаг 10 п.</span></h3>
     <div class="grid-params">
       <label>Капитал, ₽<input type="number" id="m_cap" step="1000" value="300000"></label>
+      <label>Риск на сделку, %<input type="number" id="m_risk" step="0.1" value="2"></label>
+      <label>Стоимость пункта, ₽<input type="number" id="m_pv" step="0.01" value="1.45"></label>
+      <label>Шаг цены, пунктов<input type="number" id="m_tick" step="1" value="10"></label>
+      <label>ГО за контракт, ₽<input type="number" id="m_go" step="100" value="15000"></label>
+      <label>Комиссия брокера, ₽/контр.<input type="number" id="m_brk" step="0.01" value="0.1"></label>
+      <label>Биржевой сбор тейкер, ₽<input type="number" id="m_exch" step="0.1" value="2"></label>
+      <label>Проскальзывание, пунктов<input type="number" id="m_slip" step="1" value="0"></label>
       <label class="chk"><input type="checkbox" id="m_mkin" checked> вход мейкером (сбор 0)</label>
       <label class="chk"><input type="checkbox" id="m_mktg" checked> тейки мейкером (сбор 0)</label>
       <label class="chk"><input type="checkbox" id="m_comp" checked> сложный процент</label>
@@ -1435,11 +1561,15 @@ async function loadChart(){
   await Plotly.react(gd,traces,baseLayout(yr,tk,dec.shapes,dec.annotations,keep),CFG);
   if(!mainAttached){gd.on("plotly_relayout",onMainRelayout);mainAttached=true;}
   const last=chartData[chartData.length-1],prev=chartData[chartData.length-2]||last,ld=chartDelta[chartDelta.length-1];
-  T("info",curSymbol+": "+fmtNum(last.close)+" ("+((last.close-prev.close)/prev.close*100).toFixed(2)+"%) | "+(ld==null?"Δ: —":"Δ: "+(ld>=0?"+":"")+fmtNum(ld)));
+  const age=Math.max(0,Math.round(Date.now()/1000-last.time));
+  T("info",curSymbol+": "+fmtNum(last.close)+" ("+((last.close-prev.close)/prev.close*100).toFixed(2)+"%) | "+(ld==null?"Δ: —":"Δ: "+(ld>=0?"+":"")+fmtNum(ld))+" | бар "+Math.floor(age/60)+"м "+(age%60)+"с назад");
  }catch(e){T("info","Ошибка: "+e);}}
 
-function filtersParams(){return{};}
-function moneyParams(){return{capital:+$("m_cap").value,
+function filtersParams(){return{ex_days:$("f_days").value,ex_hours:$("f_hours").value,
+ max_stop:+$("f_maxstop").value,adapt_stop:+$("f_adapt").value};}
+function moneyParams(){return{capital:+$("m_cap").value,risk_pct:+$("m_risk").value,
+ point_value:+$("m_pv").value,tick:+$("m_tick").value,margin:+$("m_go").value,
+ broker_fee:+$("m_brk").value,exchange_fee:+$("m_exch").value,slip:+$("m_slip").value,
  maker_entry:$("m_mkin").checked,maker_targets:$("m_mktg").checked,compound:$("m_comp").checked};}
 $("agStart").onclick=async()=>{
  beep("open");
@@ -1452,7 +1582,7 @@ async function pollStatus(){
  try{
   const j=await (await fetch("/api/status")).json();
   const ws=$("wsStatus");
-  ws.textContent="WS: "+(j.ws?"ok":"off")+" | сделок "+j.trades+" | Тест1: "+(j.agent.running?"вкл":"выкл");
+  ws.textContent="WS: "+(j.ws?"ok":"off")+" | свечи: "+((j.bars&&j.bars.ok)?"live":"off")+" | сделок "+j.trades+" | Тест1: "+(j.agent.running?"вкл":"выкл");
   ws.classList.toggle("bad",!j.ws);
   const a=j.agent;
   $("agPill").className="pill "+(a.running?"on":"off");
@@ -1510,6 +1640,183 @@ function zoomAbs(lo,hi){
  if(!H.win||H.view.lo<H.win.lo+40||H.view.hi>H.win.hi-40){hBuildWindow(true);renderHistory(false);}
  else hRelayoutView();}
 
+/* ===== РАЗБОР СДЕЛКИ ===== */
+const INSP_DEF={on:{entry:true,stop:true,t1:true,t2:true,exit:true,zones:true,labels:true},
+                lw:2,fs:11,zo:0.10,ext:12,style:"both"};
+let INSP=JSON.parse(JSON.stringify(INSP_DEF));
+try{const s=localStorage.getItem("insp.v1");
+    if(s){const o=JSON.parse(s);INSP=Object.assign(INSP,o);INSP.on=Object.assign({},INSP_DEF.on,o.on||{});}}catch(e){}
+function inspSave(){try{localStorage.setItem("insp.v1",JSON.stringify(INSP));}catch(e){}}
+const INSP_C={entry:"#1f77b4",stop:"#e02020",t1:"#37b451",t2:"#1e9e3e",exit:"#c8860d"};
+const INSP_N={entry:"Вход",stop:"Стоп-лосс",t1:"Тейк 1 · 50%",t2:"Тейк 2 · остаток",exit:"Выход"};
+const INSP_S={entry:"ТВХ",stop:"СТОП",t1:"Т1",t2:"Т2",exit:"ВЫХ"};
+
+function inspPV(t){const r=Math.abs(t.entry-t.stop);
+  return (t.qty&&r&&t.risk_rub)?(t.risk_rub/(t.qty*r)):1.45;}
+function inspLevels(t){
+  const long=t.direction==="long", risk=Math.abs(t.entry-t.stop)||1, pv=inspPV(t);
+  const mk=(key,price,dash)=>{
+    if(price==null||price===undefined||isNaN(price))return {key,price:null,dash,hit:false,pts:0,r:0,rub:0};
+    const pts=long?(price-t.entry):(t.entry-price);
+    return {key,price,pts,r:pts/risk,rub:pts*pv*t.qty,dash,hit:true};
+  };
+  return [mk("entry",t.entry,"solid"),mk("stop",t.stop,"dash"),
+          mk("t1",t.target1,"dot"),mk("t2",t.target,"dashdot"),mk("exit",t.exit_price,"solid")];
+}
+function inspSpread(L){
+  const hit=L.filter(o=>o.hit);
+  if(hit.length<2){const m={};L.forEach(o=>m[o.key]=0);return m;}
+  const ps=hit.map(o=>o.price), span=Math.max.apply(null,ps)-Math.min.apply(null,ps)||1;
+  const out={}; const sorted=hit.slice().sort((a,b)=>a.price-b.price); let flip=0;
+  for(let i=0;i<sorted.length;i++){
+    const prev=sorted[i-1];
+    if(prev&&Math.abs(sorted[i].price-prev.price)<span*0.07){flip=flip?0:1;out[sorted[i].key]=flip?11:-11;}
+    else out[sorted[i].key]=0;
+  }
+  L.forEach(o=>{if(out[o.key]===undefined)out[o.key]=0;});
+  return out;
+}
+function inspLadder(t,L){
+  const hit=L.filter(o=>o.hit); if(!hit.length)return "";
+  const ps=hit.map(o=>o.price);
+  let lo=Math.min.apply(null,ps), hi=Math.max.apply(null,ps);
+  const pad=(hi-lo)*0.16||20; lo-=pad; hi+=pad;
+  const W=360,Hh=300,X0=104,X1=W-112;
+  const y=p=>Hh-26-((p-lo)/(hi-lo))*(Hh-52);
+  const en=L.find(o=>o.key==="entry"), st=L.find(o=>o.key==="stop"), t2=L.find(o=>o.key==="t2");
+  let s='<svg viewBox="0 0 '+W+' '+Hh+'" class="insp-ladder" preserveAspectRatio="xMidYMid meet" role="img" aria-label="Лестница уровней сделки">';
+  s+='<defs><linearGradient id="ilg" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#fbfcfe"/><stop offset="0.55" stop-color="#f1f4f8"/><stop offset="1" stop-color="#e7ebf1"/></linearGradient>'
+   +'<linearGradient id="ilr" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#e02020" stop-opacity="'+(INSP.zo+0.04)+'"/><stop offset="1" stop-color="#e02020" stop-opacity="0.02"/></linearGradient>'
+   +'<linearGradient id="ilp" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#1e9e3e" stop-opacity="'+(INSP.zo+0.04)+'"/><stop offset="1" stop-color="#1e9e3e" stop-opacity="0.02"/></linearGradient></defs>';
+  s+='<rect x="0.5" y="0.5" width="'+(W-1)+'" height="'+(Hh-1)+'" rx="11" fill="url(#ilg)" stroke="#d5dae1"/>';
+  if(INSP.on.zones&&en.hit&&st.hit){const a=y(en.price),b=y(st.price);
+    s+='<rect x="'+X0+'" y="'+Math.min(a,b)+'" width="'+(X1-X0)+'" height="'+Math.abs(b-a)+'" fill="url(#ilr)"/>';}
+  if(INSP.on.zones&&en.hit&&t2.hit){const a=y(en.price),b=y(t2.price);
+    s+='<rect x="'+X0+'" y="'+Math.min(a,b)+'" width="'+(X1-X0)+'" height="'+Math.abs(b-a)+'" fill="url(#ilp)"/>';}
+  const off=inspSpread(L);
+  L.forEach(o=>{
+    if(!o.hit||!INSP.on[o.key])return;
+    const yy=y(o.price), c=INSP_C[o.key], ty=yy+(off[o.key]||0);
+    const da=o.key==="stop"?' stroke-dasharray="7 4"':o.key==="t1"?' stroke-dasharray="2 3"':o.key==="t2"?' stroke-dasharray="9 3 2 3"':'';
+    s+='<line x1="'+X0+'" y1="'+yy+'" x2="'+X1+'" y2="'+yy+'" stroke="'+c+'" stroke-width="'+(o.key==="entry"?Math.max(2,INSP.lw):INSP.lw)+'"'+da+' opacity="0.95"/>';
+    s+='<circle cx="'+X0+'" cy="'+yy+'" r="4.6" fill="'+c+'" stroke="#fff" stroke-width="1.6"/>';
+    if(Math.abs(ty-yy)>1)s+='<path d="M'+(X1+4)+' '+yy+' L'+(X1+10)+' '+ty+'" stroke="'+c+'" stroke-width="1" fill="none" opacity="0.6"/>';
+    s+='<text x="'+(X0-12)+'" y="'+(ty+4)+'" text-anchor="end" font-size="10.5" fill="#4a5058">'+INSP_S[o.key]+'</text>';
+    s+='<text x="'+(X1+14)+'" y="'+(ty+4)+'" font-size="'+(INSP.fs+0.5)+'" font-weight="700" fill="'+c+'">'+fmtNum(o.price)+'</text>';
+  });
+  s+='<text x="14" y="20" font-size="10" fill="#8a9099">лестница цен</text></svg>';
+  return s;
+}
+function inspTable(t,L){
+  let h='<div class="insp-scroll"><table class="insp-tbl"><thead><tr><th>Уровень</th><th>Цена</th><th>Пункты</th><th>R</th><th>₽ на '+t.qty+' контр.</th><th>Статус</th></tr></thead><tbody>';
+  L.forEach(o=>{
+    const c=INSP_C[o.key], nm=INSP_N[o.key];
+    if(!o.hit){h+='<tr class="insp-off"><td><i style="background:'+c+'"></i>'+nm+'</td><td>—</td><td>—</td><td>—</td><td>—</td><td>не достигнут</td></tr>';return;}
+    const cls=o.r>0.001?"win":o.r<-0.001?"loss":"";
+    const st=o.key==="entry"?"точка входа":o.key==="exit"?"фактический выход":o.key==="stop"?((t.note||"").indexOf("б/у")>=0?"перенесён в б/у":"за экстремумом"):"исполнен";
+    h+='<tr><td><i style="background:'+c+'"></i>'+nm+'</td><td><b>'+fmtNum(o.price)+'</b></td>'
+     +'<td class="'+cls+'">'+(o.pts>0?"+":"")+Math.round(o.pts)+'</td>'
+     +'<td class="'+cls+'">'+(o.r>0?"+":"")+o.r.toFixed(2)+'R</td>'
+     +'<td class="'+cls+'">'+(o.rub>0?"+":"")+money(o.rub)+'</td><td>'+st+'</td></tr>';
+  });
+  return h+'</tbody></table></div>';
+}
+function inspChips(t,L){
+  const pv=inspPV(t), risk=Math.abs(t.entry-t.stop);
+  const t2=L.find(o=>o.key==="t2");
+  const rr=(t2.hit&&risk)?(Math.abs(t2.price-t.entry)/risk):null;
+  const mins=Math.round((t.exit_time-t.entry_time)/60);
+  const c=[["Направление",(t.direction==="long"?"Long":"Short"),(t.direction==="long"?"win":"loss")],
+           ["Контрактов",t.qty,""],["Стоп, пунктов",Math.round(risk),""],
+           ["Риск",money(t.risk_rub||risk*pv*t.qty)+" ₽","loss"],
+           ["Плечо тейка",rr?("1 : "+rr.toFixed(1)):"—",""],
+           ["Результат",(t.pnl_rub>=0?"+":"")+money(t.pnl_rub)+" ₽",(t.pnl_rub>=0?"win":"loss")],
+           ["Комиссии",money(t.fees_rub||0)+" ₽",""],
+           ["В позиции",(t.bars_held||0)+" бар · "+mins+" мин",""]];
+  return '<div class="insp-chips">'+c.map(o=>'<span>'+o[0]+'<b class="'+o[2]+'">'+o[1]+'</b></span>').join("")+'</div>';
+}
+function inspRender(){
+  const box=$("inspBody"); if(!box)return;
+  const t=(H.selected>=0&&H.trades[H.selected])?H.trades[H.selected]:null;
+  const prev=$("inspPrev"), next=$("inspNext");
+  if(prev)prev.disabled=!(H.selected>0);
+  if(next)next.disabled=!(H.selected>=0&&H.selected<H.trades.length-1);
+  if(!t){
+    T("inspHead","сделка не выбрана");
+    box.innerHTML='<div class="insp-empty"><b>Выбери сделку в таблице результатов</b>Здесь появится её разбор: цена входа, стоп-лосс, оба тейка и фактический выход — в пунктах, R и рублях на твой объём. Линии с ценами продублируются на графике.</div>';
+    return;
+  }
+  const L=inspLevels(t);
+  T("inspHead","#"+(H.selected+1)+" · "+fmtTs(t.entry_time,300)+" · "+(t.result_r>0?"+":"")+t.result_r+"R");
+  box.innerHTML='<div class="insp-grid"><div class="insp-left">'+inspLadder(t,L)+'</div><div class="insp-right">'+inspTable(t,L)+inspChips(t,L)+'</div></div>';
+}
+function inspControlsHTML(){
+  const cb=(k,label)=>'<label class="insp-chk"><input type="checkbox" data-on="'+k+'"'+(INSP.on[k]?" checked":"")+'><span>'+label+'</span></label>';
+  const rg=(k,label,mn,mx,st)=>'<label class="insp-rng"><span>'+label+'</span><input type="range" min="'+mn+'" max="'+mx+'" step="'+st+'" data-rng="'+k+'" value="'+INSP[k]+'"><b data-out="'+k+'">'+INSP[k]+'</b></label>';
+  return '<div class="insp-ctrl">'
+   +'<div class="insp-cg insp-toggles">'+cb("entry","Вход")+cb("stop","Стоп")+cb("t1","Тейк 1")+cb("t2","Тейк 2")+cb("exit","Выход")+cb("zones","Зоны")+cb("labels","Цены")+'</div>'
+   +'<div class="insp-cg">'+rg("lw","Толщина",1,5,0.5)+rg("fs","Шрифт",9,16,1)+rg("zo","Зоны",0,0.35,0.01)+rg("ext","Продлить, баров",0,60,1)
+   +'<label class="insp-sel"><span>Вид</span><select data-sel="style"><option value="both">линии + цены</option><option value="lines">только линии</option><option value="labels">только цены</option></select></label></div>'
+   +'<div class="insp-cg insp-acts"><button class="ghost mini" id="inspReset">Сброс</button><button class="ghost mini" id="inspCopy">Копировать уровни</button><button class="ghost mini" id="inspPng">PNG графика</button></div></div>';
+}
+function inspToast(msg){
+  let el=$("inspToast");
+  if(!el){el=document.createElement("div");el.id="inspToast";el.className="insp-toast";document.body.appendChild(el);}
+  el.textContent=msg; el.classList.add("on");
+  clearTimeout(el._t); el._t=setTimeout(()=>el.classList.remove("on"),1900);
+}
+function inspSyncControls(){
+  document.querySelectorAll("#inspCard [data-on]").forEach(e=>{e.checked=!!INSP.on[e.dataset.on];});
+  document.querySelectorAll("#inspCard [data-rng]").forEach(e=>{e.value=INSP[e.dataset.rng];});
+  document.querySelectorAll("#inspCard [data-out]").forEach(e=>{e.textContent=INSP[e.dataset.out];});
+  const s=document.querySelector("#inspCard [data-sel='style']"); if(s)s.value=INSP.style;
+}
+function inspApply(){inspSave();updateOverlays();inspRender();}
+function tradeInspectorInit(){
+  const res=$("h_runStatus"); if(!res)return;
+  const card=res.closest(".card"); if(!card||$("inspCard"))return;
+  card.insertAdjacentHTML("beforebegin",
+    '<div class="card insp-card" id="inspCard"><h3>Разбор сделки <span class="tag" id="inspHead">сделка не выбрана</span><span class="grow"></span><button class="ghost mini" id="inspPrev">◀ Пред.</button><button class="ghost mini" id="inspNext">След. ▶</button></h3>'+inspControlsHTML()+'<div id="inspBody"></div></div>');
+  const root=$("inspCard");
+  root.addEventListener("change",e=>{
+    const t=e.target;
+    if(t.dataset&&t.dataset.on){INSP.on[t.dataset.on]=t.checked;inspApply();return;}
+    if(t.dataset&&t.dataset.sel){INSP[t.dataset.sel]=t.value;inspApply();return;}
+    if(t.dataset&&t.dataset.rng){INSP[t.dataset.rng]=+t.value;const o=root.querySelector("[data-out='"+t.dataset.rng+"']");if(o)o.textContent=t.value;inspApply();}
+  });
+  root.addEventListener("input",e=>{
+    const t=e.target;
+    if(t.dataset&&t.dataset.rng){INSP[t.dataset.rng]=+t.value;const o=root.querySelector("[data-out='"+t.dataset.rng+"']");if(o)o.textContent=t.value;inspApply();}
+  });
+  $("inspPrev").onclick=()=>{if(H.selected>0)selectTrade(H.selected-1);};
+  $("inspNext").onclick=()=>{if(H.selected>=0&&H.selected<H.trades.length-1)selectTrade(H.selected+1);};
+  $("inspReset").onclick=()=>{INSP=JSON.parse(JSON.stringify(INSP_DEF));inspSyncControls();inspApply();inspToast("Настройки разбора сброшены");};
+  $("inspCopy").onclick=()=>{
+    const t=(H.selected>=0)?H.trades[H.selected]:null;
+    if(!t){inspToast("Сначала выбери сделку");return;}
+    const L=inspLevels(t);
+    const txt=["Сделка #"+(H.selected+1)+" "+(t.direction==="long"?"Long":"Short")+" · "+t.qty+" контр. · "+fmtTs(t.entry_time,300)]
+      .concat(L.map(o=>INSP_N[o.key]+": "+(o.hit?fmtNum(o.price)+"  ("+(o.r>0?"+":"")+o.r.toFixed(2)+"R)"):"не достигнут")))
+      .concat(["Итог: "+(t.result_r>0?"+":"")+t.result_r+"R · "+(t.pnl_rub>=0?"+":"")+money(t.pnl_rub)+" ₽"]).join("\n");
+    const done=()=>inspToast("Уровни скопированы");
+    const fb=()=>{const ta=document.createElement("textarea");ta.value=txt;document.body.appendChild(ta);ta.select();try{document.execCommand("copy");done();}catch(e){inspToast("Не удалось скопировать");}document.body.removeChild(ta);};
+    if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(txt).then(done,fb);}else fb();
+  };
+  $("inspPng").onclick=()=>{
+    if(!H.ready||!H.sd.length){inspToast("График ещё не готов");return;}
+    Plotly.downloadImage("hchart",{format:"png",filename:"trade_"+(H.selected>=0?H.selected+1:"chart"),width:1600,height:900,scale:2});
+    inspToast("Сохраняю PNG графика");
+  };
+  document.addEventListener("keydown",e=>{
+    if(curTab!=="history"||H.selected<0)return;
+    const tag=(e.target.tagName||"").toLowerCase();
+    if(tag==="input"||tag==="select"||tag==="textarea")return;
+    if(e.key==="ArrowLeft"&&H.selected>0){e.preventDefault();selectTrade(H.selected-1);}
+    if(e.key==="ArrowRight"&&H.selected<H.trades.length-1){e.preventDefault();selectTrade(H.selected+1);}
+  });
+  inspSyncControls();inspRender();
+}
+
 function histIdx(){return H.sidx||{};}
 function historyDecor(){
  const dec=baseDecor(H.sd,H.sl,H.sdelta,"RTS ("+(AGGN[H.tf]||H.tf)+"), "+H.sl[0]+" - "+H.sl[H.sl.length-1]+(H.trades.length?"  |  сделок: "+H.trades.length:""));
@@ -1519,16 +1826,35 @@ function historyDecor(){
   dec.shapes.push({type:"line",xref:"x",x0:H.sl[ri],x1:H.sl[ri],yref:"paper",y0:0,y1:1,line:{color:WARN,width:1.4,dash:"dash"}});
   dec.annotations.push({xref:"x",x:H.sl[ri],yref:"paper",y:0.985,xanchor:"left",yanchor:"top",
    text:"⟂ "+rl.from+"→"+rl.to,showarrow:false,font:{size:10,color:WARN},bgcolor:"#fff",borderpad:2});});
- if(H.selected>=0&&H.trades[H.selected]){
-  const t=H.trades[H.selected],ei=idx[bucket(t.entry_time,H.tf)],xi=idx[bucket(t.exit_time,H.tf)];
+ const t=(H.selected>=0)?H.trades[H.selected]:null;
+ if(t){
+  const ei=idx[bucket(t.entry_time,H.tf)], xi=idx[bucket(t.exit_time,H.tf)];
   if(ei!==undefined){
-   const x0=H.sl[ei],x1=(xi!==undefined?H.sl[xi]:H.sl[Math.min(H.sd.length-1,ei+1)]);
-   dec.shapes.push({type:"line",xref:"x",x0,x1,yref:"y",y0:t.stop,y1:t.stop,line:{color:WARN,width:1.6,dash:"dash"}});
-   dec.annotations.push({xref:"x",x:x0,yref:"y",y:t.stop,xanchor:"left",text:"STOP "+fmtNum(t.stop),showarrow:false,font:{size:10,color:WARN},bgcolor:"#fff",borderpad:2});
-  }}
- if($("h_labels").checked){
+   const a=ei, b=Math.min(H.sd.length-1,(xi!==undefined?xi:ei)+INSP.ext);
+   const x0=H.sl[a], x1=H.sl[b];
+   const L=inspLevels(t), off=inspSpread(L);
+   const en=L.find(o=>o.key==="entry"), st=L.find(o=>o.key==="stop"), t1=L.find(o=>o.key==="t1"), t2=L.find(o=>o.key==="t2");
+   const zone=(p,q,col)=>{if(!p.hit||!q.hit)return;
+    dec.shapes.push({type:"rect",xref:"x",x0,x1,yref:"y",y0:Math.min(p.price,q.price),y1:Math.max(p.price,q.price),fillcolor:col,opacity:INSP.zo,line:{width:0},layer:"below"});};
+   if(INSP.on.zones){zone(en,st,"#e02020");zone(en,t2.hit?t2:t1,"#1e9e3e");}
+   L.forEach(o=>{
+    if(!o.hit||!INSP.on[o.key])return;
+    const c=INSP_C[o.key];
+    if(INSP.style!=="labels")
+     dec.shapes.push({type:"line",xref:"x",x0,x1,yref:"y",y0:o.price,y1:o.price,line:{color:c,width:(o.key==="entry"?INSP.lw+0.6:INSP.lw),dash:o.dash}});
+    if(INSP.style!=="lines"&&INSP.on.labels){
+     const rr=(o.r>0?"+":"")+o.r.toFixed(2)+"R";
+     const txt=INSP_S[o.key]+" "+fmtNum(o.price)+(o.key==="entry"?"":"  "+rr);
+     dec.annotations.push({xref:"x",x:x1,yref:"y",y:o.price,xanchor:"left",yanchor:"middle",yshift:(off[o.key]||0),text:txt,showarrow:false,font:{size:INSP.fs,color:"#fff"},bgcolor:c,bordercolor:c,borderwidth:1,borderpad:3});
+    }
+   });
+   if(INSP.on.entry&&en.hit)
+    dec.annotations.push({xref:"x",x:x0,yref:"y",y:en.price,xanchor:"right",yanchor:"bottom",text:(t.direction==="long"?"▲ Long":"▼ Short")+" · "+t.qty+" контр.",showarrow:false,font:{size:INSP.fs,color:INSP_C.entry},bgcolor:"#fff",bordercolor:INSP_C.entry,borderwidth:1,borderpad:3});
+  }
+ }
+ if($("h_labels").checked&&H.selected<0){
   const lv=hLocalView();
-  tradeLabels(H.trades,H.sl,H.sd,H.tf,H.selected,14,lv[0],lv[1]).forEach(a=>dec.annotations.push(a));}
+  tradeLabels(H.trades,H.sl,H.sd,H.tf,H.selected,14,lv[0],lv[1]).forEach(x=>dec.annotations.push(x));}
  return dec;}
 function overlayTraces(){
  const list=($("h_showAll").checked&&H.trades.length)?H.trades:[];
@@ -1686,8 +2012,8 @@ async function runHistory(){
   if(H.selected>=H.trades.length)H.selected=-1;
   T("h_runTag","Тест1 · "+j.stats.total+" сделок");
   T("h_resTag",j.stats.total+" сделок · "+money(j.money.final)+" ₽");
-  renderHistStats(j);updateOverlays();renderEquity();renderEquityRub();
-  setBox("h_runStatus","✅ "+j.stats.total+" сделок · прибыль "+(j.money.profit>=0?"+":"")+money(j.money.profit)+" ₽ ("+(j.money.return_pct>=0?"+":"")+j.money.return_pct+"%) · пропущено фильтрами/капиталом: "+j.money.skipped+".","ok");
+  renderHistStats(j);updateOverlays();renderEquity();renderEquityRub();inspRender();
+  setBox("h_runStatus","✅ "+j.stats.total+" сделок · прибыль "+(j.money.profit>=0?"+":"")+money(j.money.profit)+" ₽ ("+(j.money.return_pct>=0?"+":"")+j.money.return_pct+"%) · пропущено: "+j.money.skipped+".","ok");
  }catch(e){setBox("h_runStatus","❌ "+e,"err");}
  finally{H_RUN=false;btn.disabled=false;}}
 $("h_run").onclick=runHistory;
@@ -1701,7 +2027,7 @@ $("h_clear").onclick=()=>{
  T("h_runTag","не запущена");T("h_resTag","—");
  $("h_stats").innerHTML="";$("h_money").innerHTML="";
  document.querySelector("#h_trades tbody").innerHTML='<tr><td colspan="12" style="text-align:center;color:var(--muted)">Сделки убраны. Нажми «Запуск».</td></tr>';
- Plotly.purge("hEquity");Plotly.purge("hEquityRub");updateOverlays();
+ Plotly.purge("hEquity");Plotly.purge("hEquityRub");updateOverlays();inspRender();
  setBox("h_runStatus","Сделки убраны с графика.");};
 
 function renderHistStats(j){
@@ -1723,7 +2049,7 @@ function renderHistStats(j){
   "<span>Ожидание: <b class='"+(exp>=0?"win":"loss")+"'>"+(exp>=0?"+":"")+exp.toFixed(2)+"R</b></span>"+
   "<span>Серия убытков: <b>"+mx+"</b></span><span>Удержание: <b>"+held+" бар.</b></span>";
  const tb=document.querySelector("#h_trades tbody");tb.innerHTML="";
- if(!j.trades.length){tb.innerHTML='<tr><td colspan="12" style="text-align:center;color:var(--muted)">Сделок нет — увеличь капитал.</td></tr>';return;}
+ if(!j.trades.length){tb.innerHTML='<tr><td colspan="12" style="text-align:center;color:var(--muted)">Сделок нет — ослабь фильтры или увеличь капитал.</td></tr>';return;}
  j.trades.forEach((t,i)=>{const tr=document.createElement("tr");
   const dir=t.direction==="long"?"<span class='win'>Long</span>":"<span class='loss'>Short</span>";
   tr.innerHTML="<td>"+(i+1)+"</td><td>"+fmtTs(t.entry_time,300)+"</td><td style='text-align:left'>"+dir+"</td>"+
@@ -1736,7 +2062,7 @@ function renderHistStats(j){
 function selectTrade(i){
  H.selected=(H.selected===i?-1:i);
  document.querySelectorAll("#h_trades tbody tr").forEach((tr,k)=>tr.classList.toggle("sel",k===H.selected));
- updateOverlays();
+ updateOverlays();inspRender();
  if(H.selected>=0&&$("h_zoomSel").checked)zoomTrade();}
 function zoomTrade(){
  if(H.selected<0||!H.trades[H.selected])return;
@@ -1947,6 +2273,7 @@ async function init(){
  $("fsChart").onclick=()=>fsToggle("chartWrap");
  $("fsHist").onclick=()=>fsToggle("hBox");
  fsPaint();
+ tradeInspectorInit();
  loadChart();pollStatus();
  setInterval(pollStatus,15000);
  setInterval(()=>{if(curTab==="chart"&&$("auto").checked)loadChart();},30000);}
