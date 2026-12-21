@@ -360,6 +360,7 @@ def live_candles(sym, tf):
 P0 = {"sess_from": "07:20", "sess_to": "22:00", "sess_mult": 1.0, "bar_mult": 2.0, "range_mult": 1.0,
       "close_pct": 15.0, "eng_min": 1, "eng_max": 4, "eng_vol": 0.30, "narrow_r": 0.5, "narrow_m": 3.0,
       "retest": 12, "buf": 0.0}
+# ==== НАСТРОЙКИ В КОДЕ (на сайте не редактируются) ====
 DEF_FILT = {"ex_days": [5, 6], "ex_hours": [13, 14, 15], "max_stop": 110, "adapt_stop": 0.0}
 DEF_MONEY = {"capital": 300000, "risk_pct": 2.0, "point_value": 1.45, "tick": 10, "margin": 15000,
              "broker_fee": 0.1, "exchange_fee": 2.0, "slip": 0,
@@ -858,10 +859,6 @@ def history_run():
     p = dict(P0)
     M = dict(DEF_MONEY); M.update(d.get("money", {}))
     F = dict(DEF_FILT)
-    fr = d.get("filters", {})
-    F.update({k: v for k, v in fr.items() if k in ("max_stop", "adapt_stop")})
-    F["ex_days"] = parse_int_list(fr.get("ex_days", F["ex_days"]), DEF_FILT["ex_days"])
-    F["ex_hours"] = parse_int_list(fr.get("ex_hours", F["ex_hours"]), DEF_FILT["ex_hours"])
     setting("money", json.dumps(M)); setting("filters", json.dumps(F))
     res = backtest(HIST["data"]["candles"], p, M, F)
     return jsonify({"trades": res["trades"], "stats": stats_of(res["trades"]),
@@ -872,10 +869,6 @@ def agent_start():
     d = request.get_json(force=True)
     M = dict(DEF_MONEY); M.update(d.get("money", {}))
     F = dict(DEF_FILT)
-    fr = d.get("filters", {})
-    F.update({k: v for k, v in fr.items() if k in ("max_stop", "adapt_stop")})
-    F["ex_days"] = parse_int_list(fr.get("ex_days", F["ex_days"]), DEF_FILT["ex_days"])
-    F["ex_hours"] = parse_int_list(fr.get("ex_hours", F["ex_hours"]), DEF_FILT["ex_hours"])
     setting("money", json.dumps(M)); setting("filters", json.dumps(F))
     sym = d.get("symbol") if d.get("symbol") in ACTIVE else FOCUS["symbol"]
     AG.update(running=True, symbol=sym, tf=300, p=dict(P0), filt=F, cursor=0, pending=None, pos=None,
@@ -1104,26 +1097,12 @@ APP_HTML = r"""<!DOCTYPE html>
     <div class="row">
       <button class="run" id="h_run">▶ Запуск</button>
       <button class="ghost" id="h_clear">Убрать сделки</button>
-      <label style="display:flex;gap:6px;align-items:center;font-size:12px;cursor:pointer"><input type="checkbox" id="h_auto" checked> авто-пересчёт при изменении фильтров и капитала</label>
+      <label style="display:flex;gap:6px;align-items:center;font-size:12px;cursor:pointer"><input type="checkbox" id="h_auto" checked> авто-пересчёт при изменении капитала</label>
     </div>
-    <h3 style="margin-top:14px">Фильтры</h3>
-    <div class="grid-params">
-      <label>Дни-исключения (0=Пн…6=Вс)<input type="text" id="f_days" value="5,6"></label>
-      <label>Часы-исключения (МСК)<input type="text" id="f_hours" value="13,14,15"></label>
-      <label>Макс. стоп, пунктов (0=выкл)<input type="number" id="f_maxstop" step="5" value="110"></label>
-      <label>Макс. стоп × медианы 240 (0=выкл)<input type="number" id="f_adapt" step="0.1" value="0"></label>
-    </div>
-    <div class="note">Сигналы стратегии зафиксированы и не редактируются: перебой объёма, поглощение 1–4 баров, вход на тесте середины, стоп за экстремум. Выход: пока цена выше EMA20 (лонг) — держим; 50% на касании EMA20 и стоп в б/у; остаток когда цена закрылась за EMA20.</div>
-    <h3 style="margin-top:14px">Капитал и риск <span class="tag">RTS: пункт ≈ 1,45 ₽, шаг 10 п. — уточни у брокера</span></h3>
+    <div class="note">Сигналы стратегии зафиксированы и не редактируются: перебой объёма, поглощение 1–4 баров, вход на тесте середины, стоп за экстремум. Выход: пока цена выше EMA20 (лонг) — держим; 50% на касании EMA20 и стоп в б/у; остаток когда цена закрылась за EMA20. Выходные, 13–15 МСК и стоп больше 110 пунктов отключены в коде.</div>
+    <h3 style="margin-top:14px">Капитал</h3>
     <div class="grid-params">
       <label>Капитал, ₽<input type="number" id="m_cap" step="1000" value="300000"></label>
-      <label>Риск на сделку, %<input type="number" id="m_risk" step="0.1" value="2"></label>
-      <label>Стоимость пункта, ₽<input type="number" id="m_pv" step="0.01" value="1.45"></label>
-      <label>Шаг цены, пунктов<input type="number" id="m_tick" step="1" value="10"></label>
-      <label>ГО за контракт, ₽<input type="number" id="m_go" step="100" value="15000"></label>
-      <label>Комиссия брокера, ₽/контр.<input type="number" id="m_brk" step="0.01" value="0.1"></label>
-      <label>Биржевой сбор тейкер, ₽<input type="number" id="m_exch" step="0.1" value="2"></label>
-      <label>Проскальзывание, пунктов<input type="number" id="m_slip" step="1" value="0"></label>
       <label class="chk"><input type="checkbox" id="m_mkin" checked> вход мейкером (сбор 0)</label>
       <label class="chk"><input type="checkbox" id="m_mktg" checked> тейки мейкером (сбор 0)</label>
       <label class="chk"><input type="checkbox" id="m_comp" checked> сложный процент</label>
@@ -1459,11 +1438,8 @@ async function loadChart(){
   T("info",curSymbol+": "+fmtNum(last.close)+" ("+((last.close-prev.close)/prev.close*100).toFixed(2)+"%) | "+(ld==null?"Δ: —":"Δ: "+(ld>=0?"+":"")+fmtNum(ld)));
  }catch(e){T("info","Ошибка: "+e);}}
 
-function filtersParams(){return{ex_days:$("f_days").value,ex_hours:$("f_hours").value,
- max_stop:+$("f_maxstop").value,adapt_stop:+$("f_adapt").value};}
-function moneyParams(){return{capital:+$("m_cap").value,risk_pct:+$("m_risk").value,
- point_value:+$("m_pv").value,tick:+$("m_tick").value,margin:+$("m_go").value,
- broker_fee:+$("m_brk").value,exchange_fee:+$("m_exch").value,slip:+$("m_slip").value,
+function filtersParams(){return{};}
+function moneyParams(){return{capital:+$("m_cap").value,
  maker_entry:$("m_mkin").checked,maker_targets:$("m_mktg").checked,compound:$("m_comp").checked};}
 $("agStart").onclick=async()=>{
  beep("open");
@@ -1747,7 +1723,7 @@ function renderHistStats(j){
   "<span>Ожидание: <b class='"+(exp>=0?"win":"loss")+"'>"+(exp>=0?"+":"")+exp.toFixed(2)+"R</b></span>"+
   "<span>Серия убытков: <b>"+mx+"</b></span><span>Удержание: <b>"+held+" бар.</b></span>";
  const tb=document.querySelector("#h_trades tbody");tb.innerHTML="";
- if(!j.trades.length){tb.innerHTML='<tr><td colspan="12" style="text-align:center;color:var(--muted)">Сделок нет — ослабь фильтры или увеличь капитал.</td></tr>';return;}
+ if(!j.trades.length){tb.innerHTML='<tr><td colspan="12" style="text-align:center;color:var(--muted)">Сделок нет — увеличь капитал.</td></tr>';return;}
  j.trades.forEach((t,i)=>{const tr=document.createElement("tr");
   const dir=t.direction==="long"?"<span class='win'>Long</span>":"<span class='loss'>Short</span>";
   tr.innerHTML="<td>"+(i+1)+"</td><td>"+fmtTs(t.entry_time,300)+"</td><td style='text-align:left'>"+dir+"</td>"+
