@@ -4,7 +4,7 @@ from datetime import datetime, timezone, timedelta
 from flask import Flask, request, jsonify, Response
 
 app = Flask(__name__)
-VERSION = "terminal-v62"
+VERSION = "terminal-v63"
 
 def _clean_tok(s):
     s = s.replace("\ufeff", "").replace("\u200b", "").replace("\u00a0", " ")
@@ -43,7 +43,23 @@ EMA_PERIOD = 20
 SAFE_HOLD = 5760
 SESS_OPEN_M = 420
 SESS_CLOSE_M = 1430
-DB_DIR = "/data" if os.path.isdir("/data") else "."
+def _db_dir():
+    for k in ("DB_DIR", "RAILWAY_VOLUME_MOUNT_PATH", "DATA_DIR"):
+        v = os.getenv(k, "").strip()
+        if not v: continue
+        try:
+            os.makedirs(v, exist_ok=True)
+            p = os.path.join(v, ".wtest")
+            open(p, "w").write("ok"); os.remove(p)
+            return v
+        except Exception: pass
+    if os.path.isdir("/data"):
+        try:
+            p = "/data/.wtest"; open(p, "w").write("ok"); os.remove(p); return "/data"
+        except Exception: pass
+    return os.path.dirname(os.path.abspath(__file__))
+
+DB_DIR = _db_dir()
 DB_PATH = os.path.join(DB_DIR, "trades.db")
 
 def sess_key(ts):
@@ -259,9 +275,11 @@ def validate():
         except Exception: pass
     return act or ["RIH7"]
 
-ACTIVE = validate()
+ACTIVE = ["RIH7"]
+_env_syms = [s.strip().upper() for s in os.getenv("SYMBOLS", "").replace(";", ",").split(",") if s.strip()]
+if _env_syms: ACTIVE = _env_syms
 specs_seed()
-print("=== TERMINAL", VERSION, "| ACTIVE:", ACTIVE, "===", flush=True)
+print("=== TERMINAL", VERSION, "| start | db:", DB_PATH, "| token:", "есть" if TOKEN_ALOR else "НЕТ", flush=True)
 
 LOCK = threading.Lock()
 DELTA = {}; GUID = {}
@@ -651,6 +669,24 @@ with LOCK:
     for s in ACTIVE: DELTA.setdefault(s, new_state())
 delta_restore()
 atexit.register(delta_flush)
+def _warm_active():
+    global ACTIVE
+    for _ in range(8):
+        try:
+            act = validate()
+            if act:
+                ACTIVE = act
+                with LOCK:
+                    for s in ACTIVE: DELTA.setdefault(s, new_state())
+                print("ACTIVE:", ACTIVE, flush=True)
+                try: bars_resub()
+                except Exception: pass
+                return
+        except Exception as e:
+            print("warm:", str(e)[:120], flush=True)
+        time.sleep(20)
+
+threading.Thread(target=_warm_active, daemon=True).start()
 threading.Thread(target=ws_run, daemon=True).start()
 threading.Thread(target=bars_run, daemon=True).start()
 threading.Thread(target=flush_loop, daemon=True).start()
@@ -1839,6 +1875,10 @@ def chart_strategy():
         out["signals"] = detect_surge(cs, f("surge_mult", 2.0), 1.0, f("closepos", 0.6), f("skip_min", 60), 12, tick)
     out["last_time"] = cs[-1]["time"]
     return jsonify(out)
+
+@app.route("/healthz")
+def healthz():
+    return Response("ok", mimetype="text/plain")
 
 @app.route("/api/version")
 def api_version(): return jsonify({"version": VERSION, "active": ACTIVE})
@@ -3612,4 +3652,4 @@ if(document.readyState==="loading")document.addEventListener("DOMContentLoaded",
 def index(): return APP_HTML
 
 if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=int(os.getenv("PORT", 8080)), threaded=True)
+    app.run(host="0.0.0.0", port=int(os.getenv("PORT", 8080)), threaded=True, debug=False, use_reloader=False)
