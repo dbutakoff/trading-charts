@@ -1,0 +1,14 @@
+venv/
+.venv/
+__pycache__/
+*.pyc
+*.db
+*.db-wal
+*.db-shm
+alor_token.txt
+.git/
+app_backup*.py
+app_before*.py
+app_v*.py
+token_fix.py
+*.csv
