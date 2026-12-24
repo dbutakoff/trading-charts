@@ -4,7 +4,7 @@ from datetime import datetime, timezone, timedelta
 from flask import Flask, request, jsonify, Response
 
 app = Flask(__name__)
-VERSION = "terminal-v61"
+VERSION = "terminal-v62"
 
 def _clean_tok(s):
     s = s.replace("\ufeff", "").replace("\u200b", "").replace("\u00a0", " ")
@@ -842,6 +842,169 @@ def backtest_new(cs, spec, signals, money=None, p=None):
           "tick": tick, "tick_value": tickval, "margin": margin, "mode": "new"}
     return {"trades": trades, "money": ms}
 
+def t1_live(cs, spec, p, money=None):
+    M = dict(DEF_MONEY); M.update(money or {})
+    tick = float(spec["tick"]); tv = float(spec["tick_value"]); mg = float(spec["margin"])
+    cap0 = float(M["capital"]); rp = float(M["risk_pct"]); comp = bool(M["compound"])
+    broker = float(M["broker_fee"]); exch = float(M["exchange_fee"]); slip = float(M["slip"])
+    mk_in = bool(M["maker_entry"]); mk_tg = bool(M["maker_targets"])
+    vm = float(p.get("vol_mult", 1.2)); om = float(p.get("outstanding", 1.5))
+    wait = int(p.get("wait_bars", 3)); frac = float(p.get("limit_frac", 0.25)); buf = float(p.get("stop_buf", 2))
+    r1 = float(p.get("t1_r", 2.0)); r2 = float(p.get("t2_r", 4.0)); pf = float(p.get("t1_frac", 0.5))
+    lw = int(p.get("limit_wait", 24)); ns = int(p.get("nsess", 5))
+    endm = mins(p.get("sess_end", "23:50"))
+    if endm is None: endm = 1430
+    close_m = endm - int(float(p.get("close_before", 1.0)) * 60)
+    n = len(cs); life = []; trades = []
+    eq = cap0; peak = cap0; maxdd = 0.0; fees_all = 0.0
+    skipped = 0; cancelled = 0; expired = 0; until = -1
+    ms = {"capital": round(cap0, 2), "final": round(cap0, 2), "profit": 0.0, "return_pct": 0.0,
+          "maxdd": 0.0, "maxdd_pct": 0.0, "skipped": 0, "cancelled": 0, "expired": 0, "fees": 0.0,
+          "tick": tick, "tick_value": tv, "margin": mg, "mode": "live"}
+    if n < 60: return life, trades, ms
+    keys = [sess_key(c["time"]) for c in cs]
+    for i in range(31, n):
+        b = cs[i]
+        if b["volume"] <= 0: continue
+        av = _t1_sess_avg(cs, keys, i, ns)
+        if not av or av <= 0: continue
+        if b["volume"] < av * vm: continue
+        sell = b["close"] < b["open"]; buy = b["close"] > b["open"]
+        if not (sell or buy): continue
+        d = "long" if sell else "short"
+        hi = b["high"]; lo = b["low"]; rng = hi - lo
+        if rng <= 0: continue
+        vr = round(b["volume"] / av, 2); outs = bool(vr >= om)
+        bi = None
+        for j in range(i + 1, min(i + 1 + wait, n)):
+            c2 = cs[j]
+            if d == "long" and c2["close"] > hi: bi = j; break
+            if d == "short" and c2["close"] < lo: bi = j; break
+        rec = {"id": int(b["time"]), "dir": d, "bn_time": int(b["time"]), "vol_ratio": vr,
+               "outstanding": outs, "bn_hi": round(hi, 6), "bn_lo": round(lo, 6)}
+        if bi is None:
+            if i + wait >= n:
+                rec.update({"state": "watch", "wait_until": int(cs[min(i + wait, n - 1)]["time"])})
+                life.append(rec)
+            continue
+        if bi <= until: continue
+        seg = cs[i:bi + 1]
+        if d == "long":
+            ext = min(x["low"] for x in seg); stop = rnd_tick(ext - buf * tick, tick); entry = rnd_tick(hi - frac * rng, tick)
+        else:
+            ext = max(x["high"] for x in seg); stop = rnd_tick(ext + buf * tick, tick); entry = rnd_tick(lo + frac * rng, tick)
+        risk = abs(entry - stop)
+        if risk <= 0: continue
+        t1px = rnd_tick(entry + (risk * r1 if d == "long" else -risk * r1), tick)
+        t2px = rnd_tick(entry + (risk * r2 if d == "long" else -risk * r2), tick)
+        risk1 = (risk + 2 * slip * tick) / tick * tv
+        beq = eq if comp else cap0
+        qty = int((beq * rp / 100.0) // risk1) if risk1 > 0 else 0
+        if mg > 0 and qty > 0: qty = min(qty, int(beq // mg))
+        exp_i = min(i + lw, n - 1)
+        rec.update({"break_time": int(cs[bi]["time"]), "entry": round(entry, 6), "stop": round(stop, 6),
+                    "t1": round(t1px, 6), "t2": round(t2px, 6), "risk": round(risk, 6), "qty": qty,
+                    "expire_time": int(cs[exp_i]["time"]), "risk_rub": round(risk1 * qty, 2),
+                    "t1_r": r1, "t2_r": r2})
+        if qty < 1:
+            skipped += 1; until = bi
+            rec.update({"state": "skipped"}); life.append(rec); continue
+        ei = None; cancel = False
+        for j in range(bi + 1, min(i + 1 + lw, n)):
+            bb = cs[j]
+            if d == "long":
+                if bb["low"] <= stop: cancel = True; break
+                if bb["low"] <= entry: ei = j; break
+            else:
+                if bb["high"] >= stop: cancel = True; break
+                if bb["high"] >= entry: ei = j; break
+        if cancel:
+            cancelled += 1; until = bi
+            rec.update({"state": "cancelled", "cancel_time": int(cs[j]["time"])}); life.append(rec); continue
+        if ei is None:
+            if n - 1 < i + lw:
+                rec.update({"state": "pending", "bars_left": (i + lw) - (n - 1)})
+                life.append(rec); until = bi
+            else:
+                expired += 1; until = bi
+                rec.update({"state": "expired"}); life.append(rec)
+            continue
+        rec.update({"fill_time": int(cs[ei]["time"])})
+        q1 = 0 if qty == 1 else max(1, min(qty - 1, int(round(qty * pf))))
+        q2 = qty - q1
+        rem1, rem2 = q1, q2; cur = stop; be = False; t1ok = False; t1fill = None; t2fill = None
+        fi = ei; gross = 0.0; fees = qty * (broker + (0 if mk_in else exch)); rw = 0.0; exl = []
+        closed = False; kind = None; t1_time = None
+        for j in range(ei + 1, n):
+            bb = cs[j]; _, mm = _msk_parts(bb["time"])
+            hit = (bb["low"] <= cur) if d == "long" else (bb["high"] >= cur)
+            if hit:
+                q = rem1 + rem2
+                if q > 0:
+                    gross += pnl_rub(q, cur, entry, d, tick, tv); fees += q * (broker + exch)
+                    rw += risk_steps(q, cur, entry, d, risk, tick); exl.append((q, cur))
+                rem1 = rem2 = 0; fi = j; closed = True
+                kind = "be" if be else "stop"
+                break
+            if not t1ok:
+                touch1 = (bb["high"] >= t1px) if d == "long" else (bb["low"] <= t1px)
+                if touch1 and rem1 > 0:
+                    gross += pnl_rub(rem1, t1px, entry, d, tick, tv); fees += rem1 * (broker + (0 if mk_tg else exch))
+                    rw += risk_steps(rem1, t1px, entry, d, risk, tick); exl.append((rem1, t1px))
+                    t1fill = t1px; t1_time = int(bb["time"]); rem1 = 0; t1ok = True; cur = entry; be = True
+            if t1ok and rem2 > 0:
+                touch2 = (bb["high"] >= t2px) if d == "long" else (bb["low"] <= t2px)
+                if touch2:
+                    gross += pnl_rub(rem2, t2px, entry, d, tick, tv); fees += rem2 * (broker + (0 if mk_tg else exch))
+                    rw += risk_steps(rem2, t2px, entry, d, risk, tick); exl.append((rem2, t2px))
+                    t2fill = t2px; rem2 = 0; fi = j; closed = True; kind = "t2"; break
+            if mm >= close_m and (rem1 + rem2) > 0:
+                q = rem1 + rem2; px = rnd_tick(bb["close"], tick)
+                gross += pnl_rub(q, px, entry, d, tick, tv); fees += q * (broker + exch)
+                rw += risk_steps(q, px, entry, d, risk, tick); exl.append((q, px))
+                rem1 = rem2 = 0; fi = j; closed = True; kind = "session"; break
+            fi = j
+        if not closed:
+            lastpx = cs[n - 1]["close"]; q = rem1 + rem2
+            unreal = pnl_rub(q, lastpx, entry, d, tick, tv)
+            rec.update({"state": "active", "t1_hit": bool(t1ok), "be": bool(be), "t1_time": t1_time,
+                        "rem": q, "q1": q1, "q2": q2, "cur_stop": round(cur, 6),
+                        "unreal_rub": round(unreal, 2), "realized_rub": round(gross - fees, 2),
+                        "unreal_r": round((unreal / (risk1 * qty)) * qty, 2) if risk1 > 0 and qty else 0.0,
+                        "last_price": round(lastpx, 6), "bars_held": (n - 1) - ei})
+            life.append(rec); until = n - 1; continue
+        wsum = sum(q for q, _ in exl) or 1
+        avg = rnd_tick(sum(q * px for q, px in exl) / wsum, tick)
+        slipc = qty * 2 * slip * tv; net = gross - fees - slipc
+        fees_all += fees + slipc; eq += net
+        peak = max(peak, eq); maxdd = max(maxdd, peak - eq); until = fi
+        steps = round(abs(avg - entry) / tick) * (1 if ((avg - entry) > 0) == (d == "long") else -1)
+        rr = round(rw / wsum, 2)
+        kind_ru = {"stop": "стоп", "be": "б/у", "t2": "тейк 2", "session": "конец сессии"}.get(kind, kind)
+        note = "БН %s | пробой %s | вход %s | %d контр. | %d шагов | выход %s" % (
+            datetime.fromtimestamp(cs[i]["time"], MSK).strftime("%d.%m.%y %H:%M"),
+            datetime.fromtimestamp(cs[bi]["time"], MSK).strftime("%H:%M"),
+            datetime.fromtimestamp(cs[ei]["time"], MSK).strftime("%H:%M"),
+            qty, steps, kind_ru)
+        trades.append({"entry_time": int(cs[ei]["time"]), "entry": round(entry, 6), "stop": round(stop, 6),
+                       "target": round(t2fill, 6) if t2fill else None, "target1": round(t1fill, 6) if t1fill else None,
+                       "direction": d, "exit_time": int(cs[fi]["time"]), "exit_price": round(avg, 6),
+                       "result_r": rr, "bars_held": fi - ei, "note": note, "qty": qty, "steps": steps,
+                       "pnl_rub": round(net, 2), "fees_rub": round(fees + slipc, 2),
+                       "risk_rub": round(risk1 * qty, 2), "equity": round(eq, 2),
+                       "wrong_time": int(cs[i]["time"]), "break_time": int(cs[bi]["time"]),
+                       "vol_ratio": vr, "outstanding": outs, "exit_kind": kind})
+        rec.update({"state": "closed", "exit_time": int(cs[fi]["time"]), "exit_price": round(avg, 6),
+                    "exit_kind": kind, "result_r": rr, "pnl_rub": round(net, 2), "steps": steps,
+                    "t1_hit": bool(t1ok), "t1_time": t1_time, "be": bool(be),
+                    "equity": round(eq, 2), "bars_held": fi - ei, "note": note})
+        life.append(rec)
+    ms.update({"final": round(eq, 2), "profit": round(eq - cap0, 2),
+               "return_pct": round((eq / cap0 - 1) * 100, 2) if cap0 else 0,
+               "maxdd": round(maxdd, 2), "maxdd_pct": round(maxdd / peak * 100, 2) if peak else 0,
+               "skipped": skipped, "cancelled": cancelled, "expired": expired, "fees": round(fees_all, 2)})
+    return life, trades, ms
+
 class Ctx:
     def __init__(self, cs, p, filt=None):
         self.cs = cs; self.p = p
@@ -1455,7 +1618,7 @@ def live_hist(sym, tf, start):
     src = 3600 if tf >= 14400 else tf
     hit = LIVEHIST.get(key)
     if hit:
-        if now - hit["last"] > 60:
+        if now - hit["last"] > 45:
             new = fetch_range(sym, src, hit["last"] - 2 * src, now)
             bars = dedupe_sort(hit["raw"] + new)
             LIVEHIST[key] = {"raw": bars, "bars": agg(bars, tf) if tf != src else bars, "last": now}
@@ -1604,6 +1767,33 @@ def delta_diag():
                     "ws": WSOK["connected"], "http": WSOK["http"], "errors": WSOK["errors"][-3:],
                     "flushed": DSTAT["flushed"], "restored": DSTAT["restored"], "paused": DELTA_CTL["paused"]})
 
+@app.route("/api/chart/live")
+def chart_live():
+    sym = request.args.get("symbol", ACTIVE[0])
+    fam = sym[:2]; spec = spec_get(fam)
+    if not spec_ok(spec):
+        return jsonify({"error": "Заполни спецификацию " + CONT_NAMES.get(fam, fam) + " на вкладке История",
+                        "items": [], "trades": [], "symbol": sym, "tf": 300})
+    start, prev = prev_contract_exp(sym)
+    if not start: start = int(time.time()) - 30 * 86400
+    cs = live_hist(sym, 300, start)
+    cs = [c for c in cs if c["time"] >= start]
+    q = request.args
+    def f(k, dv):
+        try: return float(q.get(k, dv))
+        except (TypeError, ValueError): return dv
+    p = {"vol_mult": f("vol_mult", 1.2), "outstanding": f("outstanding", 1.5),
+         "wait_bars": int(f("wait_bars", 3)), "limit_frac": f("limit_frac", 0.25),
+         "stop_buf": f("stop_buf", 2), "t1_r": f("t1_r", 2.0), "t2_r": f("t2_r", 4.0),
+         "t1_frac": f("t1_frac", 0.5), "limit_wait": int(f("limit_wait", 24)),
+         "nsess": int(f("nsess", 5)), "sess_end": q.get("sess_end", "23:50"),
+         "close_before": f("close_before", 1.0)}
+    M = {"capital": f("capital", 300000), "risk_pct": f("risk_pct", 2.0)}
+    life, trades, ms = t1_live(cs, spec, p, M)
+    return jsonify({"symbol": sym, "tf": 300, "start": start, "prev": prev, "bars": len(cs),
+                    "items": life, "trades": trades, "stats": stats_of(trades), "money": ms,
+                    "last_time": cs[-1]["time"] if cs else None, "now": int(time.time())})
+
 @app.route("/api/chart/strategy", methods=["POST"])
 def chart_strategy():
     d = request.get_json(force=True)
@@ -1632,17 +1822,11 @@ def chart_strategy():
         out["error"] = "нет баров с " + datetime.fromtimestamp(start, MSK).strftime("%d.%m.%Y")
         return jsonify(out)
     if kind == "t1":
-        sig = detect_t1_new(cs, f("vol_mult", 1.2), f("outstanding", 1.5), int(f("wait_bars", 3)),
-                            f("limit_frac", 0.25), f("stop_buf", 2), int(f("nsess", 5)), tick)
-        p = {"wait_bars": int(f("wait_bars", 3)), "limit_frac": f("limit_frac", 0.25),
-             "stop_buf": f("stop_buf", 2), "t1_r": f("t1_r", 2.0), "t2_r": f("t2_r", 4.0),
-             "t1_frac": f("t1_frac", 0.5), "limit_wait": int(f("limit_wait", 24)),
-             "sess_end": P.get("sess_end", "23:50"), "close_before": f("close_before", 1.0)}
-        res = backtest_new(cs, spec, sig, M, p)
-        out["trades"] = res["trades"]; out["stats"] = stats_of(res["trades"]); out["money"] = res["money"]
-        out["wrongs"] = [{"time": s["time"], "break_time": s["break_time"], "dir": s["dir"],
-                          "hi": s["hi"], "lo": s["lo"], "vol_ratio": s["vol_ratio"],
-                          "outstanding": s["outstanding"]} for s in sig]
+        life, trades, ms = t1_live(cs, spec, P, M)
+        out["trades"] = trades; out["stats"] = stats_of(trades); out["money"] = ms
+        out["wrongs"] = [{"time": s["bn_time"], "break_time": s.get("break_time", s["bn_time"]),
+                          "dir": s["dir"], "hi": s["bn_hi"], "lo": s["bn_lo"],
+                          "vol_ratio": s["vol_ratio"], "outstanding": s["outstanding"]} for s in life]
     elif kind == "t2":
         sig = detect_t2(cs, f("narrow", 0.5), f("wide", 3.0), f("vmult", 1.0), int(f("nsess", 5)),
                         f("closepos", 0.6), f("outstanding", 1.5), f("skip_min", 60),
@@ -1916,6 +2100,7 @@ button.mini{padding:4px 9px;font-size:11px}
 button.danger{background:#fff;color:var(--dn);border:1px solid var(--dn);border-radius:6px;padding:4px 9px;font-size:11px;cursor:pointer}
 .toolbar{display:flex;flex-wrap:wrap;gap:8px;align-items:center;padding:9px 10px;margin-bottom:9px;background:linear-gradient(120deg,#070c13,#152234 46%,#0b1522);border:1px solid #223347;border-radius:10px}
 .tg{display:flex;flex-wrap:wrap;gap:6px;align-items:center;padding:5px 9px;background:rgba(255,255,255,.045);border:1px solid #2f4257;border-radius:9px}
+.tg.hot{background:linear-gradient(120deg,rgba(63,185,80,.14),rgba(45,212,191,.06));border-color:#2f6b4c}
 .tl{font-size:10px;color:#8ba7c4;text-transform:uppercase;letter-spacing:.5px;font-weight:800}
 .toolbar select,.toolbar input[type=number]{background:#0a1119;color:#e8f1fa;border:1px solid #38495f;border-radius:6px;padding:3px 6px;font-size:11.5px}
 .toolbar input[type=number]{width:62px}
@@ -1924,12 +2109,12 @@ button.danger{background:#fff;color:var(--dn);border:1px solid var(--dn);border-
 .tb{background:#1a2431;color:#dce8f5;border:1px solid #3b4f6b;border-radius:6px;padding:4px 10px;font-size:11.5px;cursor:pointer;transition:.16s}
 .tb:hover{background:#24354c;border-color:var(--teal);color:#fff}
 .tb.on{background:linear-gradient(135deg,var(--green),var(--teal));border-color:var(--green);color:#04140a;font-weight:800}
+.tb.stop{background:linear-gradient(135deg,#f85149,#d29922);border-color:#f85149;color:#2a0a06;font-weight:800}
 .tt{width:29px;height:26px;background:#1a2431;color:#dce8f5;border:1px solid #3b4f6b;border-radius:6px;cursor:pointer;font-size:13px;line-height:1}
 .tt.on{background:linear-gradient(135deg,var(--blue),var(--violet));border-color:var(--blue);color:#fff}
 .tc{display:flex;gap:4px;align-items:center;font-size:11.5px;color:#c6d5e4;cursor:pointer}.tc input{accent-color:var(--teal);margin:0}
 .tinfo{font-size:11px;color:#89a5c0;max-width:470px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.tinfo.up{color:#7fe0a8}.tinfo.dn{color:#ff9d9d}
-.tinfo.lock{color:#ffd88a}
+.tinfo.up{color:#7fe0a8}.tinfo.dn{color:#ff9d9d}.tinfo.lock{color:#ffd88a}
 .indrow{display:flex;gap:4px;align-items:center;background:#0a1119;border:1px solid #38495f;border-radius:7px;padding:2px 5px}
 .indrow input[type=number]{width:50px}.indrow input[type=checkbox]{accent-color:var(--violet);margin:0}
 .indx{background:#2a1620;border:1px solid #5a2b3b;color:#ff9d9d;border-radius:5px;width:20px;height:20px;cursor:pointer;font-size:11px;line-height:1}
@@ -1974,12 +2159,23 @@ tbody.trs tr{cursor:pointer}tbody.trs tr:hover{background:var(--info-bg)}tbody.t
 .lv td i{display:inline-block;width:9px;height:9px;border-radius:2px;margin-right:7px;vertical-align:middle}.lv tr.off td{color:#9aa5b1}
 .eq{width:100%;height:180px}
 .empty{padding:34px 16px;text-align:center;color:var(--muted)}.empty b{display:block;color:var(--ink);font-size:14px;margin-bottom:5px}
-.toast{position:fixed;left:50%;bottom:24px;transform:translate(-50%,14px);z-index:400;background:linear-gradient(135deg,#070c13,#1b2735);color:#eaf3ff;border:1px solid var(--blue);padding:9px 17px;border-radius:10px;font-size:12.5px;opacity:0;pointer-events:none;transition:.2s}
+.toast{position:fixed;left:50%;bottom:24px;transform:translate(-50%,14px);z-index:400;background:linear-gradient(135deg,#070c13,#1b2735);color:#eaf3ff;border:1px solid var(--blue);padding:9px 17px;border-radius:10px;font-size:12.5px;opacity:0;pointer-events:none;transition:.2s;max-width:min(92vw,620px)}
 .toast.on{opacity:1;transform:translate(-50%,0)}
+.toast.bn{border-color:var(--violet)}.toast.order{border-color:var(--amber)}.toast.fill{border-color:var(--blue)}.toast.win{border-color:var(--green)}.toast.loss{border-color:var(--red)}
 .legend{display:flex;gap:13px;flex-wrap:wrap;font-size:11px;color:var(--muted);margin-top:8px}.legend span{display:flex;gap:5px;align-items:center}.sw{width:10px;height:10px;border-radius:2px;display:inline-block}
 .specTbl input{width:88px;background:#fff;color:var(--ink);border:1px solid var(--edge);border-radius:6px;padding:4px 6px;font-size:12px;text-align:right}
 .specTbl td{padding:5px 7px}.specTbl tr.cur{background:var(--info-bg);box-shadow:inset 3px 0 0 var(--blue)}
 .diagpre{margin-top:9px;max-height:300px;overflow:auto;padding:9px;background:#0a1119;color:#cfe3f7;border:1px solid var(--line);border-radius:8px;font:11px/1.5 Consolas,monospace;white-space:pre-wrap}
+.stages{display:flex;flex-wrap:wrap;gap:8px}
+.stg{display:flex;align-items:center;gap:8px;padding:7px 12px;border-radius:10px;border:1px solid var(--edge);background:linear-gradient(150deg,#fff,var(--surface));min-width:132px}
+.stg i{width:9px;height:9px;border-radius:50%;flex:0 0 auto;box-shadow:0 0 0 3px rgba(0,0,0,.04)}
+.stg .k{font-size:10.5px;color:var(--muted);text-transform:uppercase;letter-spacing:.4px;font-weight:800}
+.stg b{display:block;font-size:17px;line-height:1.1;font-variant-numeric:tabular-nums}
+.stg.hot{border-color:var(--amber);background:linear-gradient(150deg,#fff,var(--warn-bg))}
+.stg.live{border-color:var(--blue);background:linear-gradient(150deg,#fff,var(--info-bg))}
+.ev{display:inline-block;padding:2px 8px;border-radius:20px;font-size:10.5px;font-weight:800;color:#fff;white-space:nowrap}
+.pos{border:1px solid var(--blue);border-radius:10px;padding:11px;background:linear-gradient(140deg,var(--info-bg),#fff)}
+.pos h4{margin:0 0 8px;font-size:13px;display:flex;gap:8px;align-items:center;flex-wrap:wrap}
 .col-h{cursor:pointer;user-select:none}
 .col-chev{margin-left:8px;width:24px;height:24px;flex:0 0 auto;border-radius:7px;border:1px solid var(--edge);background:linear-gradient(150deg,#fff,#e9eff6);color:var(--muted);display:inline-flex;align-items:center;justify-content:center;font-size:11px;transition:transform .24s}
 .col-card.is-col .col-chev{transform:rotate(-90deg)}
@@ -1991,7 +2187,7 @@ tbody.trs tr{cursor:pointer}tbody.trs tr:hover{background:var(--info-bg)}tbody.t
 .col-sum span{display:flex;gap:5px;align-items:baseline;font-size:11px;color:var(--muted);background:#fff;border:1px solid var(--edge);border-radius:20px;padding:3px 10px}
 .col-sum b{color:var(--ink);font-size:12px}
 .col-hint{font-size:10px;color:var(--muted);text-transform:uppercase;font-weight:800}
-@media(max-width:900px){#chart{height:calc(100vh - 340px)}#hchart{height:52vh;min-height:320px}.tinfo{max-width:170px}.stats span{flex:1 1 44%}}
+@media(max-width:900px){#chart{height:calc(100vh - 340px)}#hchart{height:52vh;min-height:320px}.tinfo{max-width:170px}.stats span{flex:1 1 44%}.stg{min-width:112px}}
 </style></head><body>
 <nav><span class="brand">MOEX <em>TERMINAL</em></span>
 <button id="navChart" class="active">График</button><button id="navHist">История</button><button id="navJournal">Сделки</button>
@@ -2009,8 +2205,16 @@ tbody.trs tr{cursor:pointer}tbody.trs tr:hover{background:var(--info-bg)}tbody.t
 <button class="fs" id="fsLive">⛶</button>
 <div class="empty" id="liveEmpty" style="position:absolute;inset:0;display:flex;align-items:center;justify-content:center;background:#fff;z-index:5"><b>Загружаю график…</b></div></div></div>
 
-<div class="card" style="margin-top:13px"><h3>Результаты стратегии <span class="tag" id="resTagL">не применена</span><span class="grow"></span><button class="ghost mini" id="csvBtnL">⬇ CSV</button></h3>
-<div class="box" id="runStatusL">График стоит на месте: при обновлении меняется только последний бар. Масштаб и позиция фиксируются, пока ты сам их не изменишь колесом или перетаскиванием. Кнопка «⤢ Авто-Y» подгоняет вертикаль по видимым барам, «⟲ Вид» сбрасывает всё.</div>
+<div class="card" style="margin-top:13px"><h3>Тест1 · жизненный цикл сделок <span class="tag" id="lcTag">—</span><span class="pill on" id="lcPill">онлайн</span><span class="grow"></span>
+<select id="lcFilter" style="background:#fff;color:#000;border:1px solid var(--edge);border-radius:6px;padding:4px 8px;font-size:12px"><option value="all">все события</option><option value="live">только активные</option><option value="closed">только закрытые</option></select>
+<button class="ghost mini" id="lcCsv">⬇ CSV сделок</button></h3>
+<div class="stages" id="lcStages"></div>
+<div class="note" style="margin-top:9px">Порядок на графике: <b>БН</b> (бар неправоты со стрелкой) → <b>ЛИМИТ</b> (жёлтая пунктирная заявка на ТВХ) → <b>треугольник</b> входа, если цена дошла → линии <b>СТОП / Т1 / Т2</b> пока позиция открыта → после стопа или тейка остаются только <b>БН, треугольник и крестик</b>. Если цена не дошла до ТВХ за 2 часа, заявка снимается сама.</div>
+<div id="lcActive" style="margin-top:11px"></div>
+<div class="scroll" style="margin-top:11px;max-height:320px"><table><thead><tr><th>Время (МСК)</th><th>Событие</th><th>Напр.</th><th>Цена</th><th>Контр.</th><th>Итог / деталь</th></tr></thead><tbody id="lcBody"></tbody></table></div></div>
+
+<div class="card"><h3>Результаты стратегии <span class="tag" id="resTagL">не применена</span><span class="grow"></span><button class="ghost mini" id="csvBtnL">⬇ CSV</button></h3>
+<div class="box" id="runStatusL">Тест1 работает в онлайне постоянно по текущему контракту с экспирации предыдущего. Отключить можно кнопкой в панели графика.</div>
 <div class="stats" id="moneyStatsL" style="margin-top:11px"></div><div class="stats" id="rStatsL" style="margin-top:9px"></div>
 <div id="hEqRL" class="eq" style="margin-top:11px"></div><div id="hEqL" class="eq" style="margin-top:9px"></div>
 <div class="scroll" style="margin-top:11px"><table><thead><tr><th>#</th><th>Вход</th><th>Напр.</th><th>Цена</th><th>Стоп</th><th>Т1</th><th>Т2</th><th>Выход</th><th>Шагов</th><th>Контр.</th><th>₽</th><th>R</th></tr></thead><tbody id="tbodyL" class="trs"></tbody></table></div></div>
@@ -2090,7 +2294,7 @@ tbody.trs tr{cursor:pointer}tbody.trs tr:hover{background:var(--info-bg)}tbody.t
 <div class="badge" id="bpHist"></div><div class="badge" id="btHist"></div><div class="axz x" id="axHistX"></div><div class="axz y" id="axHistY"></div>
 <div class="load" id="loadHist"><i></i><span>загрузка…</span></div><button class="fs" id="fsHist">⛶</button>
 <div class="empty" id="hEmpty"><b>Идёт загрузка</b>Первый раз история качается с брокера.</div></div></div>
-<div class="legend"><span><i class="sw" style="background:#161c24"></i>бары</span><span><i class="sw" style="background:var(--violet)"></i>EMA</span><span><i class="sw" style="background:var(--up)"></i>Long</span><span><i class="sw" style="background:var(--dn)"></i>Short</span><span><i class="sw" style="background:var(--blue)"></i>вход</span><span><i class="sw" style="background:var(--red)"></i>стоп / POC</span><span><i class="sw" style="background:var(--teal)"></i>тейк 2 / VA</span><span><i class="sw" style="background:var(--amber)"></i>выход · экспирация</span><span><i class="sw" style="background:#4a6b93;opacity:.45"></i>выходные</span></div></div>
+<div class="legend"><span><i class="sw" style="background:#161c24"></i>бары</span><span><i class="sw" style="background:var(--violet)"></i>EMA</span><span><i class="sw" style="background:var(--up)"></i>Long</span><span><i class="sw" style="background:var(--dn)"></i>Short</span><span><i class="sw" style="background:var(--blue)"></i>вход</span><span><i class="sw" style="background:var(--red)"></i>стоп / POC</span><span><i class="sw" style="background:var(--teal)"></i>тейк 2 / VA</span><span><i class="sw" style="background:var(--amber)"></i>лимит · экспирация</span><span><i class="sw" style="background:#4a6b93;opacity:.45"></i>выходные</span></div></div>
 
 <div class="card" id="inspCard" style="display:none"><h3>Разбор сделки <span class="tag" id="inspHead">—</span><span class="grow"></span><button class="ghost mini" id="inspPrev">◀</button><button class="ghost mini" id="inspNext">▶</button></h3>
 <div class="scroll" style="max-height:250px"><table class="lv" id="lvTable"></table></div><div class="stats" id="inspChips" style="margin-top:11px"></div></div>
@@ -2114,7 +2318,7 @@ function showErr(m){var b=document.getElementById("err");if(b){b.style.display="
 function hideErr(){var b=document.getElementById("err");if(b)b.style.display="none";}
 window.addEventListener("error",function(e){showErr("Ошибка JS: "+e.message+" @"+e.lineno+":"+e.colno);});
 var $=function(i){return document.getElementById(i);};var T=function(i,v){var e=$(i);if(e)e.textContent=v;};
-var UP="#1a7f37",DN="#cf222e",INK="#161c24",BLUE="#2f81f7",GREEN="#3fb950",RED="#f85149",AMBER="#d29922",VIOLET="#a371f7",TEAL="#2dd4bf",MAGENTA="#ec4899";
+var UP="#1a7f37",DN="#cf222e",INK="#161c24",BLUE="#2f81f7",GREEN="#3fb950",RED="#f85149",AMBER="#d29922",VIOLET="#a371f7",TEAL="#2dd4bf",MAGENTA="#ec4899",GREY="#9aa5b1";
 var CFG={responsive:true,displayModeBar:false,scrollZoom:false,doubleClick:false};
 var TFN={60:"1м",300:"5м",600:"10м",900:"15м",1800:"30м",3600:"1ч",14400:"4ч",86400:"1д"};
 var MAIN_TFS=[60,300,600,1800,3600,14400,86400],HIST_TFS=[300,900,1800,3600,14400,86400];
@@ -2122,21 +2326,40 @@ var MAXVIEW=2400,PAD=420,SESS_CLOSE_M=1430,MSK_OFF=10800;
 var SYMBOLS=[],FAMS=[],sound=true,actx=null,JROWS=[],curTab="chart",FSEL=null,PL_READY=false;
 var L={tf:300,sym:"RIH7",type:"ohlc",chain:true,rolls:[],marks:[],contracts:[],data:[],deltaAgg:{},
        view:null,userView:null,userY:null,viewT:null,win:null,sd:[],sl:[],sdelta:[],sidx:{},tmap:{},
-       strat:null,stratKind:"t1",stratOn:false,res:null,sel:-1,_att:false,_busy:false,_bt:null,_selfR:null,_shHash:"",_loading:false,_tailBusy:false};
+       live:null,t1live:true,strat:null,stratKind:"t2",stratOn:false,res:null,sel:-1,
+       _att:false,_busy:false,_bt:null,_selfR:null,_shHash:"",_loading:false,_tailBusy:false,_liveBusy:false,_livePrev:null};
 var H={tf:3600,type:"ohlc",fam:"RI",base:[],rolls:[],marks:[],wrongs:[],data:[],deltaAgg:{},
        view:null,userView:null,userY:null,viewT:null,win:null,sd:[],sl:[],sdelta:[],sidx:{},tmap:{},
        ready:false,adj:true,trades:[],stats:null,money:null,sel:-1,t2:null,tests:null,surge:null,t1res:null,t2res:null,
        applied:{t1:false,t2:false,surge:false},poll:null,_att:false,_busy:false,_bt:null,_selfR:null};
+try{var _tl=localStorage.getItem("t1live62");if(_tl!==null)L.t1live=(_tl==="1");}catch(e){}
 var IND={live:[{id:1,type:"EMA",period:20,color:VIOLET,on:true}],hist:[{id:2,type:"EMA",period:20,color:VIOLET,on:true}]};var SEQ=3;
 var DR={live:{tool:"pan",items:[]},hist:{tool:"pan",items:[]}};var SEL={live:-1,hist:-1};
 var VP={live:{armed:false,data:null,t0:null,t1:null,drag:false},hist:{armed:false,data:null,t0:null,t1:null,drag:false}};
 var EDIT={live:null,hist:null};var RES={src:"t1"};var SPECS={};
 var OPT={lw:2,fs:11,fill:.14,color:BLUE,series:false,vpW:.34,vpBins:90,vpOp:.6,vpSide:"left",vpVA:true,vpPOC:true,boxes:true,labels:true,rpad:12,dayGrid:true,bn:true,autoY:false,zoomSpd:1};
-try{var _o=localStorage.getItem("opt.v61");if(_o)OPT=Object.assign(OPT,JSON.parse(_o));}catch(e){}
-function saveOpt(){try{localStorage.setItem("opt.v61",JSON.stringify(OPT));}catch(e){}}
+try{var _o=localStorage.getItem("opt.v62");if(_o)OPT=Object.assign(OPT,JSON.parse(_o));}catch(e){}
+function saveOpt(){try{localStorage.setItem("opt.v62",JSON.stringify(OPT));}catch(e){}}
 function RP(){return Math.max(0,Math.min(60,Number(OPT.rpad)||0));}
-function toast(m){var e=$("tst");if(!e){e=document.createElement("div");e.id="tst";e.className="toast";document.body.appendChild(e);}e.textContent=m;e.classList.add("on");clearTimeout(e._t);e._t=setTimeout(function(){e.classList.remove("on");},2200);}
-function beep(k){if(!sound)return;try{if(!actx)actx=new(window.AudioContext||window.webkitAudioContext)();var t=actx.currentTime,o=actx.createOscillator(),g=actx.createGain();o.connect(g);g.connect(actx.destination);o.type="triangle";o.frequency.setValueAtTime(k==="ok"?660:420,t);o.frequency.exponentialRampToValueAtTime(k==="ok"?1040:300,t+.14);g.gain.setValueAtTime(.0001,t);g.gain.exponentialRampToValueAtTime(.13,t+.02);g.gain.exponentialRampToValueAtTime(.0001,t+.28);o.start(t);o.stop(t+.3);}catch(e){}}
+var STATE_RU={watch:"ждёт пробоя",pending:"лимит выставлен",active:"в сделке",closed:"закрыта",expired:"лимит снят",cancelled:"отменён до входа",skipped:"не хватает ГО"};
+var STATE_COL={watch:VIOLET,pending:AMBER,active:BLUE,closed:GREY,expired:GREY,cancelled:GREY,skipped:GREY};
+var EXIT_RU={stop:"стоп",be:"безубыток",t2:"тейк 2",session:"конец сессии"};
+function toast(m,k){var e=$("tst");if(!e){e=document.createElement("div");e.id="tst";e.className="toast";document.body.appendChild(e);}
+ e.textContent=m;e.className="toast on"+(k?" "+k:"");clearTimeout(e._t);e._t=setTimeout(function(){e.classList.remove("on");},2600);}
+function beep(k){if(!sound)return;
+ var f0=660,f1=1040,dur=.3;
+ if(k==="bn"){f0=520;f1=640;dur=.16;}
+ else if(k==="order"){f0=700;f1=900;dur=.2;}
+ else if(k==="fill"){f0=640;f1=1180;dur=.3;}
+ else if(k==="win"){f0=880;f1=1340;dur=.32;}
+ else if(k==="loss"){f0=430;f1=250;dur=.34;}
+ else if(k==="off"){f0=380;f1=300;dur=.15;}
+ try{if(!actx)actx=new(window.AudioContext||window.webkitAudioContext)();
+  var t=actx.currentTime,o=actx.createOscillator(),g=actx.createGain();
+  o.connect(g);g.connect(actx.destination);o.type="triangle";
+  o.frequency.setValueAtTime(f0,t);o.frequency.exponentialRampToValueAtTime(f1,t+dur*.5);
+  g.gain.setValueAtTime(.0001,t);g.gain.exponentialRampToValueAtTime(.12,t+.02);
+  g.gain.exponentialRampToValueAtTime(.0001,t+dur);o.start(t);o.stop(t+dur+.02);}catch(e){}}
 function p2(n){return n<10?"0"+n:""+n;}
 function mskDate(ts){return new Date((ts+MSK_OFF)*1000);}
 function sessDate(ts){var d=mskDate(ts);var m=d.getUTCHours()*60+d.getUTCMinutes();var x=new Date(Date.UTC(d.getUTCFullYear(),d.getUTCMonth(),d.getUTCDate()));if(m>=SESS_CLOSE_M)x.setUTCDate(x.getUTCDate()+1);return x;}
@@ -2232,7 +2455,9 @@ function levels(t,sp){sp=sp||curSpec();var tick=Number(sp.tick)||10,tv=Number(sp
 function spread(lv){var out={};lv.forEach(function(o){out[o.key]=0;});var hit=lv.filter(function(o){return o.hit;});if(hit.length<2)return out;
  var ps=hit.map(function(o){return o.price;}),span=Math.max.apply(null,ps)-Math.min.apply(null,ps)||1,s=hit.slice().sort(function(a,b){return a.price-b.price;}),flip=0;
  for(var i=0;i<s.length;i++){var p=s[i-1];if(p&&Math.abs(s[i].price-p.price)<span*.07){flip=flip?0:1;out[s[i].key]=flip?12:-12;}else out[s[i].key]=0;}return out;}
-function tradesOf(w){return w==="hist"?(H.applied.t1?H.trades:[]):((L.strat&&L.strat.trades)||[]);}
+function tradesOf(w){if(w==="hist")return H.applied.t1?H.trades:[];
+ if(L.t1live&&L.live)return L.live.trades||[];
+ return (L.strat&&L.strat.trades)||[];}
 function wrongsOf(w){return w==="hist"?(H.applied.t1?(H.wrongs||[]):[]):((L.strat&&L.strat.wrongs)||[]);}
 function selOf(w){return w==="hist"?H.sel:L.sel;}
 function tradeLevels(c,idx,t,tr,sh,an){
@@ -2269,42 +2494,128 @@ function bnMarks(w,c,idx,tr,sh,an){
   var long=s.dir==="long",col=long?UP:DN;
   var y=long?bar.high:bar.low;
   bx.push(c.sl[i]);by.push(y);bc.push(col);
-  bt.push("БН · бар неправоты<br>"+fmtTs(s.time,300)+" МСК · "+(long?"под LONG":"под SHORT")+" · объём ×"+s.vol_ratio+(s.outstanding?" · выдающийся":"")+"<br>пробой "+fmtTs(s.break_time,300));
+  bt.push("БН · бар неправоты<br>"+fmtTs(s.time,300)+" МСК · "+(long?"под LONG":"под SHORT")+" · объём ×"+s.vol_ratio+(s.outstanding?" · выдающийся":""));
   an.push({x:c.sl[i],y:y,xref:"x",yref:"y",text:s.outstanding?"БН★":"БН",showarrow:true,arrowhead:2,arrowsize:1.1,arrowwidth:1.7,arrowcolor:col,
    ax:0,ay:long?-34:34,font:{size:10,color:"#fff"},bgcolor:col,borderpad:3,captureevents:false});
   n++;});
  if(bx.length)tr.push({x:bx,y:by,type:"scatter",mode:"markers",marker:{symbol:"diamond",size:8,color:bc,line:{color:"#fff",width:1.2}},xaxis:"x",yaxis:"y",name:"БН",hoverinfo:"text",text:bt});
  return n;}
+function liveVisuals(c,idx,tr,sh,an){
+ var items=(L.live&&L.live.items)||[];if(!items.length)return 0;
+ var full=(c.tf===300);
+ var a=Math.max(0,c.view.lo-c.win.lo),b=Math.min(c.sd.length-1,c.view.hi-c.win.lo),lastI=c.sd.length-1;
+ var bnX=[],bnY=[],bnC=[],bnT=[],orX=[],orY=[],orT=[];
+ var eLX=[],eLY=[],eLT=[],eSX=[],eSY=[],eST=[],xX=[],xY=[],xC=[],xT=[];
+ var nb=0;
+ items.forEach(function(s){
+  var ib=idx[bucket(s.bn_time,c.tf)];
+  if(ib===undefined||ib<a-3||ib>b+3)return;
+  ib=Math.max(0,Math.min(lastI,ib));
+  var bar=c.sd[ib];if(!bar)return;
+  var long=s.dir==="long",col=long?UP:DN;
+  var dead=(s.state==="expired"||s.state==="cancelled"||s.state==="skipped");
+  var y=long?bar.high:bar.low;
+  if(OPT.bn){
+   bnX.push(c.sl[ib]);bnY.push(y);bnC.push(dead?GREY:col);
+   bnT.push("БН · бар неправоты<br>"+fmtTs(s.bn_time,300)+" МСК · "+(long?"под LONG":"под SHORT")+" · объём ×"+s.vol_ratio+(s.outstanding?" · выдающийся":"")+"<br>состояние: "+(STATE_RU[s.state]||s.state));
+   if(full&&!dead){
+    an.push({x:c.sl[ib],y:y,xref:"x",yref:"y",text:s.outstanding?"БН★":"БН",showarrow:true,arrowhead:2,arrowsize:1.1,arrowwidth:1.7,arrowcolor:col,
+     ax:0,ay:long?-34:34,font:{size:10,color:"#fff"},bgcolor:col,borderpad:3,captureevents:false});
+    nb++;}
+  }
+  if(s.state==="watch"&&full){
+   var iw=idx[bucket(s.wait_until,c.tf)];if(iw===undefined)iw=lastI;
+   sh.push({type:"rect",xref:"x",x0:ib-.45,x1:Math.min(lastI,iw)+.5,yref:"y",y0:s.bn_lo,y1:s.bn_hi,
+    fillcolor:VIOLET,opacity:.07,line:{color:VIOLET,width:1,dash:"dot"},layer:"below"});
+  }
+  if(s.state==="pending"){
+   var i0=idx[bucket(s.break_time,c.tf)];if(i0===undefined)i0=ib;
+   var i1=idx[bucket(s.expire_time,c.tf)];if(i1===undefined)i1=lastI;
+   i0=Math.max(0,Math.min(lastI,i0));i1=Math.min(lastI,Math.max(i0,i1));
+   orX.push(c.sl[i0]);orY.push(s.entry);
+   orT.push("Лимитный ордер выставлен<br>"+fmtTs(s.break_time,300)+" МСК · ТВХ "+num(s.entry)+" · "+s.qty+" контр.<br>действует до "+fmtTs(s.expire_time,300)+" · осталось баров: "+(s.bars_left||0));
+   if(full){
+    sh.push({type:"rect",xref:"x",x0:i0-.45,x1:i1+.5,yref:"y",y0:Math.min(s.entry,s.stop),y1:Math.max(s.entry,s.stop),
+     fillcolor:AMBER,opacity:.07,line:{width:0},layer:"below"});
+    sh.push({type:"line",xref:"x",x0:i0,x1:i1+.5,yref:"y",y0:s.entry,y1:s.entry,line:{color:AMBER,width:2.2,dash:"dash"}});
+    an.push({x:c.sl[i1],y:s.entry,xref:"x",yref:"y",xanchor:"left",yanchor:"middle",
+     text:"ЛИМИТ "+num(s.entry)+" · ждёт",showarrow:false,font:{size:OPT.fs,color:"#2a1d00"},bgcolor:AMBER,borderpad:3});
+   }
+  }
+  if(s.state==="active"){
+   var ie=idx[bucket(s.fill_time,c.tf)];if(ie===undefined)ie=ib;
+   ie=Math.max(0,Math.min(lastI,ie));
+   if(full){
+    var stop=s.cur_stop||s.stop;
+    var lv=[{key:"entry",price:s.entry,hit:true},{key:"stop",price:stop,hit:true},{key:"t2",price:s.t2,hit:true}];
+    if(!s.t1_hit)lv.push({key:"t1",price:s.t1,hit:true});
+    var off=spread(lv);
+    sh.push({type:"rect",xref:"x",x0:ie-.45,x1:lastI+.5,yref:"y",y0:Math.min(s.entry,stop),y1:Math.max(s.entry,stop),
+     fillcolor:s.be?TEAL:RED,opacity:.08,line:{width:0},layer:"below"});
+    lv.forEach(function(o){
+     var cc=LVC[o.key];
+     sh.push({type:"line",xref:"x",x0:ie,x1:lastI+.5,yref:"y",y0:o.price,y1:o.price,
+      line:{color:cc,width:o.key==="entry"?OPT.lw+1:OPT.lw,dash:o.key==="stop"?"dash":o.key==="t1"?"dot":o.key==="t2"?"dashdot":"solid"}});
+     if(OPT.labels){
+      var rr=(Math.abs(o.price-s.entry)/(s.risk||1))*(o.key==="entry"?0:1);
+      var sign=(long?(o.price>s.entry):(o.price<s.entry))?1:-1;
+      var txt=LVS[o.key]+" "+num(o.price)+(o.key==="entry"?"":"  "+(sign*rr).toFixed(1)+"R");
+      if(o.key==="stop"&&s.be)txt="Б/У "+num(o.price);
+      an.push({x:c.sl[lastI],y:o.price,xref:"x",yref:"y",xanchor:"left",yanchor:"middle",yshift:(off[o.key]||0),
+       text:txt,showarrow:false,font:{size:OPT.fs,color:"#fff"},bgcolor:o.key==="stop"&&s.be?TEAL:cc,borderpad:3});}
+    });
+    an.push({x:c.sl[ie],y:s.entry,xref:"x",yref:"y",xanchor:"right",yanchor:"bottom",
+     text:(long?"▲ Long":"▼ Short")+" · "+s.qty+" контр. · "+(s.t1_hit?"Т1 взят":"ждёт Т1"),
+     showarrow:false,font:{size:OPT.fs,color:BLUE},bgcolor:"#fff",bordercolor:BLUE,borderwidth:1,borderpad:3});
+   }
+  }
+  if(s.state==="active"||s.state==="closed"){
+   var ie2=idx[bucket(s.fill_time,c.tf)];
+   if(ie2!==undefined){
+   var tip="Вход "+(long?"Long":"Short")+" "+num(s.entry)+" · "+s.qty+" контр.<br>"+fmtTs(s.fill_time,300)+" МСК · стоп "+num(s.stop)+" · Т1 "+num(s.t1)+" · Т2 "+num(s.t2);
+    if(long){eLX.push(c.sl[ie2]);eLY.push(s.entry);eLT.push(tip);}else{eSX.push(c.sl[ie2]);eSY.push(s.entry);eST.push(tip);}}
+  }
+  if(s.state==="closed"){
+   var ix=idx[bucket(s.exit_time,c.tf)];
+   if(ix!==undefined){xX.push(c.sl[ix]);xY.push(s.exit_price);xC.push(s.result_r>0?UP:DN);
+    xT.push("Выход "+num(s.exit_price)+" · "+(EXIT_RU[s.exit_kind]||s.exit_kind)+"<br>"+(s.result_r>0?"+":"")+s.result_r+"R · "+sgn(s.pnl_rub)+" ₽ · "+fmtTs(s.exit_time,300)+" МСК");}
+  }
+ });
+ if(bnX.length)tr.push({x:bnX,y:bnY,type:"scatter",mode:"markers",marker:{symbol:"diamond",size:9,color:bnC,line:{color:"#fff",width:1.3}},xaxis:"x",yaxis:"y",name:"БН",hoverinfo:"text",text:bnT});
+ if(orX.length)tr.push({x:orX,y:orY,type:"scatter",mode:"markers",marker:{symbol:"circle-open",size:12,color:AMBER,line:{color:AMBER,width:2.4}},xaxis:"x",yaxis:"y",name:"Лимит выставлен",hoverinfo:"text",text:orT});
+ if(eLX.length)tr.push({x:eLX,y:eLY,type:"scatter",mode:"markers",marker:{symbol:"triangle-up",size:14,color:UP,line:{color:"#fff",width:1.6}},xaxis:"x",yaxis:"y",name:"Вход Long",hoverinfo:"text",text:eLT});
+ if(eSX.length)tr.push({x:eSX,y:eSY,type:"scatter",mode:"markers",marker:{symbol:"triangle-down",size:14,color:DN,line:{color:"#fff",width:1.6}},xaxis:"x",yaxis:"y",name:"Вход Short",hoverinfo:"text",text:eST});
+ if(xX.length)tr.push({x:xX,y:xY,type:"scatter",mode:"markers",marker:{symbol:"x",size:11,color:xC,line:{color:"#fff",width:1.3}},xaxis:"x",yaxis:"y",name:"Выход",hoverinfo:"text",text:xT});
+ return nb;
+}
 function strategyVisuals(w){
  var c=C(w),idx=c.sidx,tr=[],sh=[],an=[];
- var simple=(w==="live"&&c.tf!==300);
  try{
-  if(!simple){
-   var sigs=(w==="hist"?(H.applied.t2&&H.t2?H.t2:[]):((L.strat&&L.strat.signals)||[]));
-   sigs.forEach(function(s){
-    var i0=idx[bucket(s.t0,c.tf)],i1=idx[bucket(s.t1,c.tf)];if(i0===undefined||i1===undefined)return;
-    var col=s.dir==="long"?UP:DN;
-    if(OPT.boxes)sh.push({type:"rect",xref:"x",x0:i0-.45,x1:i1+.45,yref:"y",y0:s.lo,y1:s.hi,fillcolor:col,opacity:.12,line:{color:s.outstanding?AMBER:col,width:s.outstanding?2:1.2},layer:"below"});
-    tr.push({x:[c.sl[i1]],y:[s.dir==="long"?s.lo:s.hi],type:"scatter",mode:"markers",marker:{symbol:s.dir==="long"?"triangle-up":"triangle-down",size:13,color:col,line:{color:s.outstanding?AMBER:"#fff",width:s.outstanding?2.2:1.4}},xaxis:"x",yaxis:"y",hoverinfo:"text",text:[(s.dir==="long"?"LONG":"SHORT")+" · перебой ×"+s.ratio+" · объём ×"+s.vol_ratio]});
-    if(OPT.labels)an.push({x:c.sl[i1],y:s.dir==="long"?s.lo:s.hi,xref:"x",yref:"y",text:s.dir==="long"?"LONG":"SHORT",showarrow:false,yanchor:s.dir==="long"?"top":"bottom",yshift:s.dir==="long"?-18:18,font:{size:10.5,color:"#fff"},bgcolor:col,borderpad:4});});
-   var sur=(w==="hist"?(H.applied.surge&&H.surge?H.surge:[]):[]);
-   sur.forEach(function(s){
-    var i0=idx[bucket(s.t0,c.tf)],i1=idx[bucket(s.t1,c.tf)];if(i0===undefined||i1===undefined)return;
-    var col=s.dir==="long"?BLUE:MAGENTA;
-    if(OPT.boxes)sh.push({type:"rect",xref:"x",x0:i0-.45,x1:i1+.45,yref:"y",y0:s.lo,y1:s.hi,fillcolor:col,opacity:.10,line:{color:col,width:1.2,dash:"dot"},layer:"below"});
-    tr.push({x:[c.sl[i1]],y:[s.dir==="long"?s.hi:s.lo],type:"scatter",mode:"markers",marker:{symbol:s.dir==="long"?"triangle-up":"triangle-down",size:12,color:col,line:{color:"#fff",width:1.3}},xaxis:"x",yaxis:"y",hoverinfo:"text",text:["Перебой объёма ×"+s.vol_ratio]});
-    if(s.test_time!=null){var jt=idx[bucket(s.test_time,c.tf)];if(jt!==undefined)an.push({x:c.sl[jt],y:s.test_price,xref:"x",yref:"y",text:"Test",showarrow:false,yanchor:s.dir==="long"?"top":"bottom",yshift:s.dir==="long"?-14:14,font:{size:10,color:"#fff"},bgcolor:TEAL,borderpad:3});}});
-   var tests=(w==="hist"?(H.applied.t2&&H.tests?H.tests:[]):((L.strat&&L.strat.tests)||[]));
-   tests.forEach(function(t){var i=idx[bucket(t.time,c.tf)];if(i===undefined)return;
-    an.push({x:c.sl[i],y:t.price,xref:"x",yref:"y",text:"Test",showarrow:false,yanchor:t.dir==="long"?"top":"bottom",yshift:t.dir==="long"?-14:14,font:{size:10,color:"#fff"},bgcolor:TEAL,borderpad:3});});
+  if(w==="live"&&L.t1live){
+   var nb=liveVisuals(c,idx,tr,sh,an);
+   var be=$("tbLive").querySelector("[data-bninfo]");
+   if(be)be.textContent=(c.tf===300)?(nb?("БН в окне: "+nb):""):"на этом ТФ только входы и выходы";
+  }else{
+   var simple=(w==="live"&&c.tf!==300);
+   if(!simple){
+    var sigs=(w==="hist"?(H.applied.t2&&H.t2?H.t2:[]):((L.strat&&L.strat.signals)||[]));
+    sigs.forEach(function(s){
+     var i0=idx[bucket(s.t0,c.tf)],i1=idx[bucket(s.t1,c.tf)];if(i0===undefined||i1===undefined)return;
+     var col=s.dir==="long"?UP:DN;
+     if(OPT.boxes)sh.push({type:"rect",xref:"x",x0:i0-.45,x1:i1+.45,yref:"y",y0:s.lo,y1:s.hi,fillcolor:col,opacity:.12,line:{color:s.outstanding?AMBER:col,width:s.outstanding?2:1.2},layer:"below"});
+     tr.push({x:[c.sl[i1]],y:[s.dir==="long"?s.lo:s.hi],type:"scatter",mode:"markers",marker:{symbol:s.dir==="long"?"triangle-up":"triangle-down",size:13,color:col,line:{color:s.outstanding?AMBER:"#fff",width:s.outstanding?2.2:1.4}},xaxis:"x",yaxis:"y",hoverinfo:"text",text:[(s.dir==="long"?"LONG":"SHORT")+" · перебой ×"+s.ratio+" · объём ×"+s.vol_ratio]});
+     if(OPT.labels)an.push({x:c.sl[i1],y:s.dir==="long"?s.lo:s.hi,xref:"x",yref:"y",text:s.dir==="long"?"LONG":"SHORT",showarrow:false,yanchor:s.dir==="long"?"top":"bottom",yshift:s.dir==="long"?-18:18,font:{size:10.5,color:"#fff"},bgcolor:col,borderpad:4});});
+    var tests=(w==="hist"?(H.applied.t2&&H.tests?H.tests:[]):((L.strat&&L.strat.tests)||[]));
+    tests.forEach(function(t){var i=idx[bucket(t.time,c.tf)];if(i===undefined)return;
+     an.push({x:c.sl[i],y:t.price,xref:"x",yref:"y",text:"Test",showarrow:false,yanchor:t.dir==="long"?"top":"bottom",yshift:t.dir==="long"?-14:14,font:{size:10,color:"#fff"},bgcolor:TEAL,borderpad:3});});
+   }
+   var list=tradesOf(w);
+   if(list.length)tradeMarks(c,idx,list,tr,sh,an,selOf(w),!simple);
+   var nbn=simple?0:bnMarks(w,c,idx,tr,sh,an);
+   if(w==="live"){var be2=$("tbLive").querySelector("[data-bninfo]");if(be2)be2.textContent=simple?"режим: только входы/выходы":(nbn?("БН в окне: "+nbn):"");}
   }
   if(w==="hist"&&H.applied.t2&&c.sd.length){var ep=Number($("eEma").value)||50;
    tr.push({x:c.sl,y:ema(c.sd.map(function(x){return x.close;}),ep),type:"scatter",mode:"lines",line:{color:TEAL,width:1.5,dash:"dot"},xaxis:"x",yaxis:"y",name:"EMA"+ep,hoverinfo:"skip"});}
-  var list=tradesOf(w);
-  if(list.length)tradeMarks(c,idx,list,tr,sh,an,selOf(w),!simple);
-  var nbn=simple?0:bnMarks(w,c,idx,tr,sh,an);
-  if(w==="live"){var be=$("tbLive").querySelector("[data-bninfo]");
-   if(be)be.textContent=simple?"режим: только входы/выходы":(nbn?("БН в окне: "+nbn):"");}
  }catch(e){showErr("Слой стратегии: "+e.message);}
  return{traces:tr,shapes:sh,ann:an};}
 function decor(w,a,b){
@@ -2396,7 +2707,8 @@ function softRefresh(forceShapes){
  }catch(e){render("live",false);return;}
  var d=decor("live",a,b),sv=strategyVisuals("live");
  var sh=d.s.concat(sv.shapes),an=d.a.concat(sv.ann);
- var hash=sh.length+"|"+an.length+"|"+c.view.lo+"|"+c.view.hi+"|"+L.sel+"|"+(L.strat?(L.strat.trades||[]).length:0)+"|"+OPT.bn+"|"+OPT.labels+"|"+OPT.boxes+"|"+OPT.fs;
+ var sig=(L.live&&L.live.items)?L.live.items.map(function(s){return s.id+":"+s.state+":"+(s.t1_hit?1:0);}).join(","):"";
+ var hash=sh.length+"|"+an.length+"|"+c.view.lo+"|"+c.view.hi+"|"+L.sel+"|"+OPT.bn+"|"+OPT.labels+"|"+OPT.fs+"|"+sig+"|"+(L.t1live?1:0);
  if(forceShapes||hash!==c._shHash){c._shHash=hash;Plotly.relayout(gd,{shapes:sh,annotations:an});}
  if(OPT.autoY){
   var fl=gd._fullLayout,yr=yranges(sd,c.sdelta,a,b),u={};
@@ -2611,8 +2923,8 @@ function onUp(w,e){var ed=EDIT[w],vp=VP[w],dr=DR[w],c=C(w);
    if(!OPT.series){dr.tool="pan";syncTools(w);toast("Фигура добавлена · режим выключен");}else toast("Фигура добавлена");}
   draw(w);return;}
  if(ed.mode==="edit"){EDIT[w]=null;saveDraw(w);draw(w);}}
-function saveDraw(w){try{localStorage.setItem("dr61."+w+"."+C(w).tf,JSON.stringify(DR[w].items));}catch(e){}}
-function loadDraw(w){try{var s=localStorage.getItem("dr61."+w+"."+C(w).tf);DR[w].items=s?JSON.parse(s):[];}catch(e){DR[w].items=[];}SEL[w]=-1;}
+function saveDraw(w){try{localStorage.setItem("dr62."+w+"."+C(w).tf,JSON.stringify(DR[w].items));}catch(e){}}
+function loadDraw(w){try{var s=localStorage.getItem("dr62."+w+"."+C(w).tf);DR[w].items=s?JSON.parse(s):[];}catch(e){DR[w].items=[];}SEL[w]=-1;}
 function vpInfo(w,t){var e=$(ids(w).tb).querySelector("[data-vpinfo]");if(e)e.textContent=t;}
 function fetchProfile(w,t0,t1){var c=C(w);if(!c.data.length||t0==null||t1==null)return;
  var a=t0,b=t1;if(b<a){var q=a;a=b;b=q;}VP[w].t0=a;VP[w].t1=b;vpInfo(w,"профиль считается…");
@@ -2626,6 +2938,10 @@ function syncTools(w){var tb=$(ids(w).tb);
  var pb=tb.querySelector("[data-vparmed]");if(pb)pb.classList.toggle("on",VP[w].armed);
  var sa=tb.querySelector("[data-stratapply]");if(sa)sa.classList.toggle("on",!!L.stratOn);
  var ch=tb.querySelector("[data-chain]");if(ch)ch.classList.toggle("on",!!L.chain);
+ var t1=tb.querySelector("[data-t1toggle]");
+ if(t1){t1.textContent=L.t1live?"■ Выключить":"▶ Включить";t1.className="tb "+(L.t1live?"stop":"on");}
+ var t1s=tb.querySelector("[data-t1state]");
+ if(t1s){t1s.className="pill "+(L.t1live?"on":"off");t1s.textContent=L.t1live?"онлайн":"выключена";}
  $(ids(w).stage).style.cursor=armed(w)?"crosshair":"";syncProps(w);}
 function syncProps(w){var tb=$(ids(w).tb),d=(SEL[w]>=0)?DR[w].items[SEL[w]]:null;
  var c=tb.querySelector("[data-opt=color]"),lw=tb.querySelector("[data-opt=lw]"),fl=tb.querySelector("[data-opt=fill]"),lb=tb.querySelector("[data-selinfo]");
@@ -2637,7 +2953,8 @@ function toolbarHTML(w){
  var tfs=(w==="hist"?HIST_TFS:MAIN_TFS);
  return '<div class="tg"><span class="tl">ТФ</span>'+tfs.map(function(tf){return '<button class="tb'+(tf===C(w).tf?" on":"")+'" data-tf="'+tf+'">'+(TFN[tf]||tf)+'</button>';}).join("")+'</div>'
  +(w==="live"?'<div class="tg"><span class="tl">Инструмент</span><select data-sym></select><button class="tb on" data-type="ohlc">Bars</button><button class="tb" data-type="candlestick">Candles</button><button class="tb" data-chain>⟂ Склейка</button><span class="tinfo" data-priceinfo>—</span><span class="tinfo" data-deltabar>Δ тек. бара: —</span><span class="tinfo" data-deltainfo>дельта: —</span><span class="tinfo" data-volinfo></span><span class="tinfo" data-chaininfo></span></div>'
- +'<div class="tg"><span class="tl">Стратегия</span><select data-strat><option value="t1">Тест1 · бар неправоты · 5м</option><option value="t2">Тест2 · перебой узкого · 1ч/1д</option><option value="surge">Перебой объёма</option></select><button class="tb" data-stratapply>▶ Применить</button><button class="tb" data-stratclear>■ Убрать</button><label class="tc"><input type="checkbox" data-opt="bn"'+(OPT.bn?" checked":"")+'><span>БН</span></label><span class="tinfo" data-bninfo></span><span class="tinfo" data-stratinfo>не применена</span></div>':"")
+ +'<div class="tg hot"><span class="tl">Тест1 · онлайн 5м</span><span class="pill on" data-t1state>онлайн</span><button class="tb stop" data-t1toggle>■ Выключить</button><label class="tc"><input type="checkbox" data-opt="bn"'+(OPT.bn?" checked":"")+'><span>БН</span></label><span class="tinfo" data-t1counts>—</span><span class="tinfo" data-bninfo></span></div>'
+ +'<div class="tg"><span class="tl">Разбор</span><select data-strat><option value="t2">Тест2 · перебой узкого</option><option value="surge">Перебой объёма</option></select><button class="tb" data-stratapply>▶ Применить</button><button class="tb" data-stratclear>■ Убрать</button><span class="tinfo" data-stratinfo>не применена</span></div>':"")
  +'<div class="tg"><span class="tl">Индикаторы</span><span data-indlist style="display:flex;gap:6px;flex-wrap:wrap">'+indHTML(w)+'</span><button class="tb" data-indadd>+ EMA</button></div>'
  +'<div class="tg"><span class="tl">Профиль объёма</span><button class="tb" data-vparmed>▤ Профиль</button><span class="tl">ширина</span><input type="range" data-opt="vpW" min="0.1" max="0.6" step="0.02" value="'+OPT.vpW+'"><span class="tl">бины</span><input type="number" data-opt="vpBins" min="12" max="200" step="6" value="'+OPT.vpBins+'"><span class="tl">плотность</span><input type="range" data-opt="vpOp" min="0.15" max="1" step="0.05" value="'+OPT.vpOp+'"><select data-opt="vpSide"><option value="left">слева</option><option value="right">справа</option></select><label class="tc"><input type="checkbox" data-opt="vpVA"'+(OPT.vpVA?" checked":"")+'><span>VA</span></label><label class="tc"><input type="checkbox" data-opt="vpPOC"'+(OPT.vpPOC?" checked":"")+'><span>POC</span></label><button class="tb" data-vpclear>✕ Сброс</button><span class="tinfo" data-vpinfo>нажми «Профиль» → клик по бару или протяжка</span></div>'
  +'<div class="tg"><span class="tl">Рисование</span><button class="tt on" data-tool="pan" title="Панорама">✥</button><button class="tt" data-tool="line" title="Линия">╱</button><button class="tt" data-tool="rect" title="Прямоугольник">▭</button><label class="tc"><input type="checkbox" data-opt="series"'+(OPT.series?" checked":"")+'><span>серия</span></label><input type="color" data-opt="color" value="'+OPT.color+'"><input type="range" data-opt="lw" min="1" max="6" step="1" value="'+OPT.lw+'"><input type="range" data-opt="fill" min="0" max="0.5" step="0.02" value="'+OPT.fill+'"><button class="tb" data-dup>Копия</button><button class="tb" data-del>Удалить</button><button class="tb" data-clear>Очистить</button><span class="tinfo" data-selinfo>ничего не выделено</span></div>'
@@ -2646,9 +2963,16 @@ function bindToolbar(w){
  var tb=$(ids(w).tb),I=ids(w);tb.innerHTML=toolbarHTML(w);crossInit(w);
  var sel=tb.querySelector("[data-sym]");
  if(sel){sel.innerHTML="";SYMBOLS.forEach(function(s){sel.appendChild(new Option(s,s));});sel.value=L.sym;
-  sel.onchange=function(){L.sym=this.value;L.data=[];L.view=null;L.userView=null;L.userY=null;L.viewT=null;L.marks=[];VP.live.data=null;VP.live.t0=VP.live.t1=null;loadDraw("live");loadMarks();loadLive();if(L.stratOn)applyChartStrategy(false);};
+  sel.onchange=function(){L.sym=this.value;L.data=[];L.view=null;L.userView=null;L.userY=null;L.viewT=null;L.marks=[];L.live=null;L._livePrev=null;L.sel=-1;
+   VP.live.data=null;VP.live.t0=VP.live.t1=null;loadDraw("live");loadMarks();loadLive();pollLive(true);if(L.stratOn)applyChartStrategy(false);};
   tb.querySelectorAll("[data-type]").forEach(function(b){b.onclick=function(){L.type=b.dataset.type;tb.querySelectorAll("[data-type]").forEach(function(x){x.classList.toggle("on",x.dataset.type===L.type);});render("live",false);};});
   tb.querySelector("[data-chain]").onclick=function(){L.chain=!L.chain;L.view=null;L.userView=null;L.userY=null;L.viewT=null;syncTools("live");loadLive();toast(L.chain?"Склейка включена":"Только текущий контракт");};
+  tb.querySelector("[data-t1toggle]").onclick=function(){
+   L.t1live=!L.t1live;try{localStorage.setItem("t1live62",L.t1live?"1":"0");}catch(e){}
+   syncTools("live");
+   if(L.t1live){L._livePrev=null;pollLive(true);toast("Тест1 включён · онлайн 5м","fill");beep("fill");}
+   else{L.live=null;L.sel=-1;clearResults("L");paintLive();softRefresh(true);toast("Тест1 выключен","off");beep("off");}
+  };
   var ss=tb.querySelector("[data-strat]");ss.value=L.stratKind;
   ss.onchange=function(){L.stratKind=this.value;if(L.stratOn)applyChartStrategy(false);};
   tb.querySelector("[data-stratapply]").onclick=function(){applyChartStrategy(false);};
@@ -2689,7 +3013,7 @@ function bindToolbar(w){
  tb.querySelectorAll("[data-opt]").forEach(function(inp){var k=inp.dataset.opt;
   if(inp.type==="checkbox"){inp.checked=!!OPT[k];inp.onchange=function(){OPT[k]=this.checked;saveOpt();
    if(k==="autoY"){if(w==="live")lockInfo();toast(OPT.autoY?"Вертикаль подрастает за ценой":"Вертикаль заморожена");return;}
-   render("live",false);render("hist",false);};}
+   if(w==="live")softRefresh(true);else render(w,false);};}
   else if(inp.tagName==="SELECT"){inp.value=OPT[k];inp.onchange=function(){OPT[k]=this.value;saveOpt();draw("live");draw("hist");};}
   else{inp.value=OPT[k];inp.oninput=function(){var v=parseFloat(this.value);if(isNaN(v))return;
    if(k==="color"||k==="lw"||k==="fill")setProp(w,k,v);else OPT[k]=v;saveOpt();
@@ -2756,7 +3080,7 @@ document.addEventListener("keydown",function(e){var w=(curTab==="hist")?"hist":"
 function switchTab(t){curTab=t;
  $("navChart").classList.toggle("active",t==="chart");$("navHist").classList.toggle("active",t==="hist");$("navJournal").classList.toggle("active",t==="journal");
  $("viewChart").style.display=t==="chart"?"":"none";$("viewHist").style.display=t==="hist"?"":"none";$("viewJournal").style.display=t==="journal"?"":"none";
- if(t==="chart"){resizeAll();if(!L.data.length)loadLive();deltaVerdict();}
+ if(t==="chart"){resizeAll();if(!L.data.length)loadLive();deltaVerdict();pollLive(true);}
  if(t==="hist")startHist(false);
  if(t==="journal")loadJournal();}
 function loadMarks(){fetch("/api/rolls?symbol="+encodeURIComponent(L.sym)).then(function(r){return r.json();}).then(function(j){L.marks=j.marks||[];if(L.sd.length)softRefresh(true);}).catch(function(){});}
@@ -2787,6 +3111,116 @@ function t2Params(){return{narrow:Number($("pNarrow").value)||.5,wide:Number($("
 function t1Params(){return{vol_mult:Number($("t1Vol").value)||1.2,outstanding:Number($("t1Out").value)||1.5,wait_bars:Number($("t1Wait").value)||3,limit_frac:Number($("t1Frac").value)||.25,stop_buf:Number($("t1Buf").value)||2,t1_r:Number($("t1R1").value)||2,t2_r:Number($("t1R2").value)||4,t1_frac:Number($("t1Part").value)||.5,limit_wait:Number($("t1Life").value)||24,sess_end:$("t1End").value||"23:50",close_before:Number($("t1Close").value)||1,nsess:Number($("pSess").value)||5};}
 function stratParams(){var p=t2Params(),q=t1Params();for(var k in q)p[k]=q[k];return p;}
 function stratInfo(t){var e=$("tbLive").querySelector("[data-stratinfo]");if(e)e.textContent=t;}
+function liveQuery(){var p=t1Params(),m=moneyParams(),q=["symbol="+encodeURIComponent(L.sym)];
+ for(var k in p)q.push(k+"="+encodeURIComponent(p[k]));
+ for(var k2 in m)q.push(k2+"="+encodeURIComponent(m[k2]));
+ return q.join("&");}
+function liveNotify(prev,cur){
+ if(!prev)return;
+ var pm={};prev.forEach(function(s){pm[s.id]=s;});
+ cur.forEach(function(s){
+  var p=pm[s.id];
+  if(!p){if(s.state==="watch"){beep("bn");toast("БН "+fmtTs(s.bn_time,300)+" · "+(s.dir==="long"?"под LONG":"под SHORT")+" · объём ×"+s.vol_ratio,"bn");}return;}
+  if(p.state!==s.state){
+   if(s.state==="pending"){beep("order");toast("Лимит выставлен "+num(s.entry)+" · "+s.qty+" контр. · до "+fmtTs(s.expire_time,300),"order");}
+   else if(s.state==="active"){beep("fill");toast("Вход "+(s.dir==="long"?"Long":"Short")+" "+num(s.entry)+" · "+s.qty+" контр. · стоп "+num(s.stop),"fill");}
+   else if(s.state==="closed"){beep(s.result_r>0?"win":"loss");toast("Выход "+num(s.exit_price)+" · "+(EXIT_RU[s.exit_kind]||"")+" · "+(s.result_r>0?"+":"")+s.result_r+"R · "+sgn(s.pnl_rub)+" ₽",s.result_r>0?"win":"loss");}
+   else if(s.state==="expired"){beep("off");toast("Лимит снят "+num(s.entry)+" — цена не дошла за 2 часа","off");}
+   else if(s.state==="cancelled"){beep("off");toast("Заявка отменена "+num(s.entry)+" — стоп задет до входа","off");}
+  }else if(s.state==="active"&&!p.t1_hit&&s.t1_hit){beep("win");toast("Тейк 1 "+num(s.t1)+" взят · стоп в безубыток","win");}
+ });
+}
+function pollLive(force){
+ if(!L.t1live){paintLive();return;}
+ if(curTab!=="chart"&&!force)return;
+ if(L._liveBusy)return;L._liveBusy=true;
+ fetch("/api/chart/live?"+liveQuery()).then(function(r){return r.json();}).then(function(j){
+  L._liveBusy=false;
+  if(j.error){L.live={items:[],trades:[],error:j.error};paintLive();clearResults("L");
+   var e=$("tbLive").querySelector("[data-t1counts]");if(e)e.textContent="⚠ "+j.error;return;}
+  var prev=L._livePrev;
+  L.live=j;L._livePrev=j.items||[];
+  if(L.sel>=(j.trades||[]).length)L.sel=-1;
+  L.res=(j.trades&&j.trades.length)?{trades:j.trades,stats:j.stats,money:j.money}:null;
+  if(L.res){paintStats(L.res,"L");paintEq(L.res,"L");}else clearResults("L");
+  paintLive();paintInsp("live");
+  liveNotify(prev,j.items||[]);
+  softRefresh(true);
+ }).catch(function(){L._liveBusy=false;});
+}
+function evRow(t,kind,s,detail,price,qty,res){
+ var col={bn:VIOLET,order:AMBER,fill:BLUE,t1:GREEN,exit:(res>0?UP:DN),expire:GREY,cancel:GREY,watch:VIOLET}[kind]||GREY;
+ var name={bn:"БН · бар неправоты",order:"Лимит выставлен",fill:"Вход · треугольник",t1:"Тейк 1 · стоп в б/у",exit:"Выход · крестик",expire:"Лимит снят",cancel:"Заявка отменена",watch:"БН ждёт пробоя"}[kind]||kind;
+ return '<tr><td>'+fmtTs(t,300)+'</td><td style="text-align:left"><span class="ev" style="background:'+col+'">'+name+'</span></td>'
+  +'<td style="text-align:left"><span class="'+(s.dir==="long"?"win":"loss")+'">'+(s.dir==="long"?"Long":"Short")+'</span></td>'
+  +'<td>'+(price==null?"—":num(price))+'</td><td>'+(qty==null?"—":qty)+'</td><td style="text-align:left">'+detail+'</td></tr>';
+}
+function paintLive(){
+ var j=L.live||{},it=j.items||[];
+ var cnt={watch:0,pending:0,active:0,closed:0,expired:0,cancelled:0,skipped:0};
+ it.forEach(function(s){cnt[s.state]=(cnt[s.state]||0)+1;});
+ T("lcTag",(j.symbol||L.sym)+" · расчёт 5м · баров "+(j.bars||0)+(j.prev?(" · с "+fmtTs(j.start||0,86400)+" ("+j.prev+")"):""));
+ var pill=$("lcPill");if(pill){pill.className="pill "+(L.t1live?"on":"off");pill.textContent=L.t1live?"онлайн":"выключена";}
+ var stages=[["watch","БН ждёт пробоя",VIOLET,""],["pending","Лимит выставлен",AMBER,"hot"],["active","В сделке",BLUE,"live"],["closed","Закрыто",GREY,""],["expired","Лимит снят",GREY,""],["cancelled","Отменено",GREY,""]];
+ $("lcStages").innerHTML=stages.map(function(s){
+  return '<div class="stg '+s[3]+'"><i style="background:'+s[2]+'"></i><div><span class="k">'+s[1]+'</span><b>'+(cnt[s[0]]||0)+'</b></div></div>';}).join("");
+ var e=$("tbLive").querySelector("[data-t1counts]");
+ if(e)e.textContent=L.t1live?("БН "+cnt.watch+" · лимит "+cnt.pending+" · в сделке "+cnt.active+" · закрыто "+cnt.closed+" · снято "+(cnt.expired+cnt.cancelled)):"Тест1 выключен";
+ var act=it.filter(function(s){return s.state==="active";});
+ var pend=it.filter(function(s){return s.state==="pending";});
+ var html="";
+ act.forEach(function(s){
+  var sp=specFor(L.sym),tick=Number(sp.tick)||10;
+  html+='<div class="pos"><h4><span class="pill on">позиция открыта</span> '+(s.dir==="long"?"▲ Long":"▼ Short")+' · '+s.qty+' контр. · вход '+fmtTs(s.fill_time,300)+' МСК'
+   +(s.t1_hit?' <span class="pill wr">Т1 взят · б/у</span>':'')+'</h4><div class="stats">'
+   +'<span>ТВХ<b>'+num(s.entry)+'</b></span>'
+   +'<span>'+(s.be?"Стоп б/у":"Стоп")+'<b class="loss">'+num(s.cur_stop||s.stop)+'</b></span>'
+   +'<span>Тейк 1 '+(s.t1_r||2)+'R<b class="'+(s.t1_hit?"":"win")+'">'+num(s.t1)+(s.t1_hit?" ✓":"")+'</b></span>'
+   +'<span>Тейк 2 '+(s.t2_r||4)+'R<b class="win">'+num(s.t2)+'</b></span>'
+   +'<span>Осталось контр.<b>'+s.rem+'</b></span>'
+   +'<span>Стоп, шагов<b>'+Math.round(Math.abs(s.entry-s.stop)/tick)+'</b></span>'
+   +'<span>Плавающий ₽<b class="'+(s.unreal_rub>=0?"win":"loss")+'">'+sgn(s.unreal_rub)+'</b></span>'
+   +'<span>Зафиксировано ₽<b class="'+(s.realized_rub>=0?"win":"loss")+'">'+sgn(s.realized_rub)+'</b></span>'
+   +'<span>Баров в позиции<b>'+(s.bars_held||0)+'</b></span></div></div>';
+ });
+ pend.forEach(function(s){
+  html+='<div class="pos" style="border-color:'+AMBER+';background:linear-gradient(140deg,'+'var(--warn-bg),#fff)"><h4><span class="pill wr">лимит ждёт</span> '
+   +(s.dir==="long"?"▲ Long":"▼ Short")+' · ТВХ '+num(s.entry)+' · '+s.qty+' контр.</h4><div class="stats">'
+   +'<span>Выставлен<b>'+fmtTs(s.break_time,300)+'</b></span>'
+   +'<span>Действует до<b>'+fmtTs(s.expire_time,300)+'</b></span>'
+   +'<span>Осталось баров<b>'+(s.bars_left||0)+'</b></span>'
+   +'<span>Стоп будет<b class="loss">'+num(s.stop)+'</b></span>'
+   +'<span>Т1 будет<b class="win">'+num(s.t1)+'</b></span>'
+   +'<span>Т2 будет<b class="win">'+num(s.t2)+'</b></span>'
+   +'<span>Риск<b class="loss">'+rub(s.risk_rub)+' ₽</b></span></div></div>';
+ });
+ if(!html)html='<div class="note">Сейчас нет ни открытой позиции, ни выставленной заявки. Стратегия ждёт новый бар неправоты.</div>';
+ $("lcActive").innerHTML=html;
+ var flt=$("lcFilter").value,ev=[];
+ it.forEach(function(s){
+  if(s.state==="watch")ev.push({t:s.bn_time,k:"watch",s:s,p:null,q:null,d:"объём ×"+s.vol_ratio+(s.outstanding?" · выдающийся":"")+" · ждём закрытия за "+(s.dir==="long"?"HIGH":"LOW")});
+  else ev.push({t:s.bn_time,k:"bn",s:s,p:null,q:null,d:"объём ×"+s.vol_ratio+(s.outstanding?" · выдающийся":"")});
+  if(s.break_time&&(s.state==="pending"||s.state==="active"||s.state==="closed"))ev.push({t:s.break_time,k:"order",s:s,p:s.entry,q:s.qty,d:"пробой подтверждён · заявка до "+fmtTs(s.expire_time,300)});
+  if(s.fill_time)ev.push({t:s.fill_time,k:"fill",s:s,p:s.entry,q:s.qty,d:"цена дошла до ТВХ · стоп "+num(s.stop)+" · Т1 "+num(s.t1)+" · Т2 "+num(s.t2)});
+  if(s.t1_time)ev.push({t:s.t1_time,k:"t1",s:s,p:s.t1,q:s.q1||Math.ceil(s.qty/2),d:"первая часть закрыта · стоп перенесён в безубыток"});
+  if(s.exit_time)ev.push({t:s.exit_time,k:"exit",s:s,p:s.exit_price,q:s.qty,d:(EXIT_RU[s.exit_kind]||s.exit_kind)+" · "+sgn(s.pnl_rub)+" ₽ · "+s.steps+" шагов",r:s.result_r});
+  if(s.state==="expired")ev.push({t:s.expire_time,k:"expire",s:s,p:s.entry,q:s.qty,d:"2 часа прошли · заявка снята, сделки нет"});
+  if(s.state==="cancelled")ev.push({t:s.cancel_time||s.break_time,k:"cancel",s:s,p:s.stop,q:s.qty,d:"стоп задет до входа · заявка снята"});
+ });
+ ev.sort(function(a,b){return b.t-a.t;});
+ if(flt==="live")ev=ev.filter(function(x){return x.s.state==="active"||x.s.state==="pending"||x.s.state==="watch";});
+ if(flt==="closed")ev=ev.filter(function(x){return x.s.state==="closed"||x.s.state==="expired"||x.s.state==="cancelled";});
+ ev=ev.slice(0,80);
+ var tb=$("lcBody");
+ if(!ev.length){tb.innerHTML='<tr><td colspan="6" style="text-align:center;color:var(--muted)">'+(L.t1live?"Событий пока нет — стратегия ждёт бар неправоты.":"Тест1 выключен.")+'</td></tr>';}
+ else tb.innerHTML=ev.map(function(x){return evRow(x.t,x.k,x.s,x.d,x.p,x.q,x.r||0);}).join("");
+ var box=$("runStatusL");
+ if(box){
+  if(!L.t1live){box.className="box warn";box.textContent="Тест1 выключен. Включи кнопкой в панели графика.";}
+  else if(j.error){box.className="box err";box.textContent="⚠ "+j.error;}
+  else{box.className="box ok";box.textContent="✅ Онлайн · закрыто сделок "+cnt.closed+" · в сделке "+cnt.active+" · заявок ждёт "+cnt.pending+" · БН без пробоя "+cnt.watch+" · снято заявок "+(cnt.expired+cnt.cancelled)+". Расчёт только по "+(j.symbol||L.sym)+" с экспирации "+(j.prev||"—")+".";}
+ }
+}
 function applyChartStrategy(silent){
  var tb=$("tbLive"),ss=tb.querySelector("[data-strat]");if(ss)L.stratKind=ss.value;
  if(!silent)stratInfo("считается…");
@@ -2796,16 +3230,15 @@ function applyChartStrategy(silent){
  .then(function(res){var j=res.j;
   if(!res.ok||j.error){L.stratOn=false;stratInfo("⚠ "+(j.error||("HTTP "+res.status)));if(!silent)toast(j.error||"Ошибка стратегии");syncTools("live");softRefresh(true);return;}
   L.strat=j;L.stratOn=true;
-  if(L.sel>=(j.trades||[]).length)L.sel=-1;
-  L.res=(j.trades&&j.trades.length)?{trades:j.trades,stats:j.stats,money:j.money}:null;
-  var st=j.start?fmtTs(j.start,86400):"—";
-  var mode=(L.tf===300)?"полный разбор + БН":"только входы/выходы";
-  stratInfo("только "+L.sym+" · с "+st+" ("+(j.prev||"")+") · расчёт "+(TFN[j.tf]||j.tf)+" · сделок "+(j.trades||[]).length+" · "+mode);
-  if(L.res){paintStats(L.res,"L");paintEq(L.res,"L");}else clearResults("L");
-  paintInsp("live");softRefresh(true);syncTools("live");
-  if(!silent){beep("ok");toast("Стратегия по "+L.sym+" · сделок "+(j.trades||[]).length+" · "+mode);}
+  stratInfo((L.stratKind==="t2"?"Тест2":"Перебой объёма")+" · "+(TFN[j.tf]||j.tf)+" · сделок "+(j.trades||[]).length+" · сигналов "+(j.signals||[]).length);
+  if(!L.t1live){L.res=(j.trades&&j.trades.length)?{trades:j.trades,stats:j.stats,money:j.money}:null;
+   if(L.res){paintStats(L.res,"L");paintEq(L.res,"L");}else clearResults("L");}
+  softRefresh(true);syncTools("live");
+  if(!silent){beep("ok");toast("Разбор применён · сделок "+(j.trades||[]).length);}
  }).catch(function(e){stratInfo("⚠ "+e);if(!silent)toast(String(e));});}
-function removeChartStrategy(){L.strat=null;L.stratOn=false;L.sel=-1;L.res=null;stratInfo("не применена");clearResults("L");paintInsp("live");softRefresh(true);syncTools("live");toast("Стратегия убрана");}
+function removeChartStrategy(){L.strat=null;L.stratOn=false;stratInfo("не применена");
+ if(!L.t1live){L.res=null;clearResults("L");}
+ softRefresh(true);syncTools("live");toast("Разбор убран");}
 function refreshChartStrategy(){if(L.stratOn&&curTab==="chart"&&!document.hidden)applyChartStrategy(true);}
 function applyHistTf(){if(!H.ready)return;H.data=aggregate(H.base,H.tf);H.deltaAgg={};H.view=null;H.userView=null;H.userY=null;H.viewT=null;H.tmap={};render("hist",true);}
 function startHist(force){
@@ -2885,8 +3318,8 @@ function syncApplied(){
  var bs=$("btnSurge");if(bs){bs.textContent=H.applied.surge?"Убрать перебой":"Применить перебой";bs.classList.toggle("on",H.applied.surge);}
  T("stSurge",H.applied.surge?((H.surge||[]).length+" сигналов"):"не применён");colSummary();}
 function clearResults(sfx){
- ["moneyStats","rStats","tbody"].forEach(function(k){var e=$(k+sfx);if(e)e.innerHTML=(k==="tbody")?'<tr><td colspan="12" style="text-align:center;color:var(--muted)">Стратегия не применена.</td></tr>':"";});
- T("resTag"+sfx,"не применена");
+ ["moneyStats","rStats","tbody"].forEach(function(k){var e=$(k+sfx);if(e)e.innerHTML=(k==="tbody")?'<tr><td colspan="12" style="text-align:center;color:var(--muted)">Сделок нет.</td></tr>':"";});
+ T("resTag"+sfx,"нет закрытых сделок");
  var ic=$("inspCard"+sfx);if(ic)ic.style.display="none";
  if(plotlyOK()){try{Plotly.purge("hEq"+sfx);Plotly.purge("hEqR"+sfx);}catch(e){}}}
 function paintStats(j,sfx){
@@ -2903,9 +3336,7 @@ function paintStats(j,sfx){
  if(!(j.trades||[]).length){tb.innerHTML='<tr><td colspan="12" style="text-align:center;color:var(--muted)">Сделок нет.</td></tr>';return;}
  j.trades.forEach(function(t,i){var tr=document.createElement("tr");
   tr.innerHTML='<td>'+(i+1)+'</td><td>'+fmtTs(t.entry_time,300)+'</td><td style="text-align:left"><span class="'+(t.direction==="long"?"win":"loss")+'">'+(t.direction==="long"?"Long":"Short")+'</span></td><td>'+num(t.entry)+'</td><td>'+num(t.stop)+'</td><td>'+num(t.target1)+'</td><td>'+num(t.target)+'</td><td>'+fmtTs(t.exit_time,300)+'</td><td>'+(t.steps!=null?(t.steps>0?"+":"")+t.steps:"—")+'</td><td>'+t.qty+'</td><td class="'+(t.pnl_rub>=0?"win":"loss")+'">'+(t.pnl_rub>=0?"+":"")+rub(t.pnl_rub)+'</td><td class="'+(t.result_r>0?"win":"loss")+'">'+(t.result_r>0?"+":"")+t.result_r+'R</td>';
-  tr.title=t.note||"";tr.onclick=function(){selectTradeGen(sfx==="L"?"live":"hist",i);};tb.appendChild(tr);});
- var box=$("runStatus"+sfx);
- if(box){box.className="box ok";box.textContent="✅ "+s.total+" сделок · прибыль "+(m.profit>=0?"+":"")+rub(m.profit)+" ₽. Кликни строку — уровни на графике.";}}
+  tr.title=t.note||"";tr.onclick=function(){selectTradeGen(sfx==="L"?"live":"hist",i);};tb.appendChild(tr);});}
 function paintEq(j,sfx){
  if(!plotlyOK()||!j||!(j.trades||[]).length){if(plotlyOK()){try{Plotly.purge("hEq"+sfx);Plotly.purge("hEqR"+sfx);}catch(e){}}return;}
  var c=0,x=[],y=[],col=[];
@@ -3030,7 +3461,7 @@ function saveSpec(fam){var row={fam:fam};
  .then(function(r){return r.json();}).then(function(j){if(j.spec){SPECS[fam]=j.spec;renderSpecTbl();updateSpec();toast("Спецификация "+fam+" сохранена");
   if(H.fam===fam){if(H.applied.t1)applyT1();if(H.applied.t2)applyT2();}
   if(VP.live.data&&VP.live.t0!=null)fetchProfile("live",VP.live.t0,VP.live.t1);
-  if(L.stratOn)applyChartStrategy(true);}});}
+  pollLive(true);if(L.stratOn)applyChartStrategy(true);}});}
 function updateSpec(){var e=$("specInfo");if(!e)return;var s=SPECS[H.fam];var f=FAMS.find(function(x){return x.fam===H.fam;})||{name:H.fam};
  T("specTag",f.name);colSummary();
  if(!s||!(Number(s.tick)>0&&Number(s.tick_value)>0&&Number(s.margin)>0)){e.innerHTML="<b>"+f.name+"</b> · нажми «Взять из API» или заполни шаг, стоимость шага и ГО вручную.";return;}
@@ -3045,7 +3476,7 @@ function syncSpecs(silent){var btn=$("specSync");if(btn){btn.disabled=true;btn.t
   if(btn){btn.disabled=false;btn.textContent="⟳ Взять из API";}
   if(j.specs){SPECS={};j.specs.forEach(function(s){SPECS[s.fam]=s;});renderSpecTbl();updateSpec();}
   if(!silent)toast(j.note||("Обновлено: "+(j.updated||0)));
-  if(H.applied.t1)applyT1();if(H.applied.t2)applyT2();if(L.stratOn)applyChartStrategy(true);})
+  if(H.applied.t1)applyT1();if(H.applied.t2)applyT2();pollLive(true);if(L.stratOn)applyChartStrategy(true);})
  .catch(function(){if(btn){btn.disabled=false;btn.textContent="⟳ Взять из API";}if(!silent)toast("Не удалось взять из API");});}
 function showRaw(){var box=$("specRawBox");if(!box)return;if(box.style.display!=="none"){box.style.display="none";return;}
  box.style.display="";box.textContent="Запрашиваю поля…";var s=SPECS[H.fam]||{},sym=s.symbol||"";
@@ -3072,9 +3503,9 @@ function tokSave(){var v=$("tokInput").value.trim();if(v.length<20){toast("Ск�
  .then(function(res){b.disabled=false;b.textContent="Сохранить и переподключить";
   if(!res.ok||res.j.error){toast(res.j.error||"Не удалось сохранить");return;}
   $("tokInput").value="";tokPaint(res.j);toast(res.j.ok?"Токен принят, сокеты переподключаются":"Токен сохранён, но отвергнут");
-  if(res.j.ok)setTimeout(function(){if(curTab==="chart"){loadLive();deltaVerdict();}},2500);})
+  if(res.j.ok)setTimeout(function(){if(curTab==="chart"){loadLive();deltaVerdict();pollLive(true);}},2500);})
  .catch(function(e){b.disabled=false;b.textContent="Сохранить и переподключить";toast(String(e));});}
-var COLK="col61";var COLST={spec:true,strat:true};
+var COLK="col62";var COLST={spec:true,strat:true};
 try{var _cs=localStorage.getItem(COLK);if(_cs)COLST=Object.assign(COLST,JSON.parse(_cs));}catch(e){}
 function colSave(){try{localStorage.setItem(COLK,JSON.stringify(COLST));}catch(e){}}
 function colMake(card,key,inner){if(!card||card.dataset.col)return;card.dataset.col=key;card.classList.add("col-card");
@@ -3114,10 +3545,10 @@ function reloadHist(){if(H.poll){clearInterval(H.poll);H.poll=null;}
  H.ready=false;H.trades=[];H.wrongs=[];H.applied.t1=false;H.applied.t2=false;H.applied.surge=false;H.t2=null;H.tests=null;H.surge=null;H.sel=-1;
  clearResults("");$("hProg").style.width="0%";syncApplied();startHist(true);}
 function csvExport(sfx){
- var list=(sfx==="L"?((L.strat&&L.strat.trades)||[]):H.trades);
+ var list=(sfx==="L"?tradesOf("live"):H.trades);
  if(!list.length){toast("Нет сделок");return;}
- var head="n,direction,bn_time_msk,break_time_msk,entry_time_msk,entry,stop,t1,t2,exit_time_msk,exit_price,steps,result_r,qty,pnl_rub,equity,note";
- var rows=list.map(function(t,i){return [i+1,t.direction,t.wrong_time?fmtTs(t.wrong_time,60):"",t.break_time?fmtTs(t.break_time,60):"",fmtTs(t.entry_time,60),t.entry,t.stop,t.target1||"",t.target||"",fmtTs(t.exit_time,60),t.exit_price,t.steps!=null?t.steps:"",t.result_r,t.qty,t.pnl_rub,t.equity,'"'+String(t.note||"").replace(/"/g,"'")+'"'].join(",");});
+ var head="n,direction,bn_time_msk,break_time_msk,entry_time_msk,entry,stop,t1,t2,exit_time_msk,exit_price,exit_kind,steps,result_r,qty,pnl_rub,equity,note";
+ var rows=list.map(function(t,i){return [i+1,t.direction,t.wrong_time?fmtTs(t.wrong_time,60):"",t.break_time?fmtTs(t.break_time,60):"",fmtTs(t.entry_time,60),t.entry,t.stop,t.target1||"",t.target||"",fmtTs(t.exit_time,60),t.exit_price,t.exit_kind||"",t.steps!=null?t.steps:"",t.result_r,t.qty,t.pnl_rub,t.equity,'"'+String(t.note||"").replace(/"/g,"'")+'"'].join(",");});
  var b=new Blob(["\ufeff"+head+"\n"+rows.join("\n")],{type:"text/csv;charset=utf-8"}),a=document.createElement("a");
  a.href=URL.createObjectURL(b);a.download="trades.csv";document.body.appendChild(a);a.click();document.body.removeChild(a);toast("CSV сохранён");}
 function boot(){
@@ -3128,6 +3559,7 @@ function boot(){
  $("btnT2").onclick=function(){if(H.applied.t2)removeT2();else applyT2();};
  $("btnSurge").onclick=function(){if(H.applied.surge)removeSurge();else applySurge();};
  $("resT1").onclick=function(){useSource("t1");};$("resT2").onclick=function(){useSource("t2");};
+ $("lcFilter").onchange=paintLive;$("lcCsv").onclick=function(){csvExport("L");};
  $("famSel").onchange=function(){H.fam=this.value;H.ready=false;H.view=null;H.userView=null;H.userY=null;H.viewT=null;H.trades=[];H.wrongs=[];
   H.applied.t1=false;H.applied.t2=false;H.applied.surge=false;H.t2=null;H.surge=null;H.sel=-1;
   clearResults("");syncApplied();renderSpecTbl();updateSpec();
@@ -3137,7 +3569,8 @@ function boot(){
  ["pNarrow","pWide","pVmult","pSess","pPos","pOut","pSkip","pNvol","pMaxT","eFrac","eBuf","eEma","eBe","eWait","eT1"].forEach(function(id){$(id).onchange=function(){if(H.applied.t2)applyT2();if(H.applied.surge)applySurge();if(L.stratOn)applyChartStrategy(true);};});
  $("pMid").onchange=function(){if(H.applied.t2)applyT2();if(L.stratOn)applyChartStrategy(true);};
  $("pSurge").onchange=function(){if(H.applied.surge)applySurge();if(L.stratOn)applyChartStrategy(true);};
- ["mCap","mRisk","fDays","fHours","fStop","t1Vol","t1Out","t1Wait","t1Frac","t1Buf","t1R1","t1R2","t1Part","t1Life","t1End","t1Close"].forEach(function(id){$(id).onchange=function(){updateSpec();if(H.applied.t1)applyT1();if(H.applied.t2)applyT2();if(L.stratOn)applyChartStrategy(true);};});
+ ["mCap","mRisk","fDays","fHours","fStop"].forEach(function(id){$(id).onchange=function(){updateSpec();if(H.applied.t1)applyT1();if(H.applied.t2)applyT2();pollLive(true);if(L.stratOn)applyChartStrategy(true);};});
+ ["t1Vol","t1Out","t1Wait","t1Frac","t1Buf","t1R1","t1R2","t1Part","t1Life","t1End","t1Close"].forEach(function(id){$(id).onchange=function(){updateSpec();if(H.applied.t1)applyT1();pollLive(true);if(L.stratOn)applyChartStrategy(true);};});
  $("t1New").onchange=function(){if(H.applied.t1)applyT1();};
  $("honest").onchange=function(){if(H.applied.t1)applyT1();};
  $("adjRoll").onchange=function(){H.ready=false;H._reapply=true;H.view=null;H.userView=null;H.userY=null;H.viewT=null;setBox("hStatus","Пересобираю серию…");startHist(false);};
@@ -3162,13 +3595,14 @@ function boot(){
   var fs=$("famSel");fs.innerHTML="";FAMS.forEach(function(f){fs.appendChild(new Option(f.name,f.fam));});fs.value=H.fam;
   bindToolbar("live");bindToolbar("hist");loadDraw("live");loadDraw("hist");
   $("specSync").onclick=function(){syncSpecs(false);};$("specRaw").onclick=showRaw;
-  loadSpecs().then(function(){syncSpecs(true);});
-  clearResults("L");clearResults("");loadMarks();deltaVerdict();
-  loadPlotly(function(ok){if(ok)loadLive();else{var em=$("liveEmpty");if(em){em.style.display="flex";em.innerHTML="<b>График недоступен</b>Библиотека не загрузилась. Таблицы и стратегии работают.";}}});
+  loadSpecs().then(function(){syncSpecs(true);pollLive(true);});
+  clearResults("L");clearResults("");paintLive();loadMarks();deltaVerdict();
+  loadPlotly(function(ok){if(ok){loadLive();pollLive(true);}else{var em=$("liveEmpty");if(em){em.style.display="flex";em.innerHTML="<b>График недоступен</b>Библиотека не загрузилась. Таблицы и стратегии работают.";}}});
  }).catch(function(){SYMBOLS=["RIH7"];L.sym="RIH7";FAMS=[{fam:"RI",name:"RTS"}];bindToolbar("live");bindToolbar("hist");loadPlotly(function(ok){if(ok)loadLive();});});
  syncApplied();syncResBtns();colInit();tokCheck();setInterval(tokCheck,180000);
  pollStatus();setInterval(pollStatus,20000);
  setInterval(pollTail,3000);
+ setInterval(function(){if(!document.hidden)pollLive(false);},5000);
  setInterval(refreshChartStrategy,60000);
  setInterval(function(){if(PL_READY||typeof window.Plotly!=="undefined")return;loadPlotly(function(ok){if(ok)loadLive();});},45000);}
 if(document.readyState==="loading")document.addEventListener("DOMContentLoaded",boot);else boot();
