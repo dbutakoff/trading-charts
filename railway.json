@@ -3,7 +3,7 @@
   "build": { "builder": "DOCKERFILE", "dockerfilePath": "Dockerfile" },
   "deploy": {
     "startCommand": "sh -c 'gunicorn app:app --workers 1 --threads 8 --worker-class gthread --timeout 180 --graceful-timeout 30 --log-level info --bind 0.0.0.0:${PORT:-8080}'",
-    "healthcheckPath": "/healthz",
+    "healthcheckPath": "/api/health",
     "healthcheckTimeout": 180,
     "restartPolicyType": "ON_FAILURE",
     "restartPolicyMaxRetries": 10
